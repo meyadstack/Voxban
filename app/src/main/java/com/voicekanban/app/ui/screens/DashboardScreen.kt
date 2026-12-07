@@ -34,14 +34,15 @@ import com.voicekanban.app.ai.DateParser
 import com.voicekanban.app.data.TxType
 import com.voicekanban.app.data.categoryEmoji
 import com.voicekanban.app.data.formatMoney
+import com.voicekanban.app.data.formatSignedMoney
 import com.voicekanban.app.fitness.WorkoutTracker
 import com.voicekanban.app.ui.MainViewModel
 import com.voicekanban.app.ui.Section
 import com.voicekanban.app.ui.components.AiAvatar
 import com.voicekanban.app.ui.components.AvatarMood
-import com.voicekanban.app.ui.components.BarChart
 import com.voicekanban.app.ui.components.DonutChart
 import com.voicekanban.app.ui.components.LegendRow
+import com.voicekanban.app.ui.components.LineAreaChart
 import com.voicekanban.app.ui.components.ProgressRing
 import com.voicekanban.app.ui.theme.ResponsiveContainer
 import com.voicekanban.app.ui.theme.VK
@@ -52,6 +53,7 @@ import java.time.YearMonth
 import java.time.ZoneId
 import java.time.format.TextStyle
 import java.util.Locale
+import kotlin.math.roundToInt
 
 private val CHART_COLORS = listOf(
     Color(0xFF8BE28B), Color(0xFF6366F1), Color(0xFFF59E0B), Color(0xFF06B6D4),
@@ -88,6 +90,8 @@ fun DashboardScreen(vm: MainViewModel, onSettings: () -> Unit) {
     val monthTx = app.transactions.filter { YearMonth.from(it.at.day()) == month }
     val income = monthTx.filter { it.type == TxType.INCOME }.sumOf { it.amount }
     val spent = monthTx.filter { it.type == TxType.EXPENSE }.sumOf { it.amount }
+    val remaining = income - spent
+    val remainingPct = if (income > 0.0) ((remaining / income) * 100.0).roundToInt() else null
     val byCat = monthTx.filter { it.type == TxType.EXPENSE }.groupBy { it.category }.mapValues { e -> e.value.sumOf { it.amount } }.entries.sortedByDescending { it.value }
     val topCats = byCat.take(5)
     val spentByDay = week.map { d -> app.transactions.filter { it.type == TxType.EXPENSE && it.at.day() == d }.sumOf { it.amount } }
@@ -186,7 +190,49 @@ fun DashboardScreen(vm: MainViewModel, onSettings: () -> Unit) {
                     }
 
                     val moneyCard: @Composable () -> Unit = {
-                        DashCard("Money", "${month.month.getDisplayName(TextStyle.FULL, Locale.getDefault())} · balance ${formatMoney(income - spent, cur)}", onOpen = { vm.setSection(Section.MONEY) }) {
+                        val isDeficit = remaining < 0.0
+                        val balanceBg = if (isDeficit) c.highSoft else c.limeTile
+                        val balanceFg = if (isDeficit) c.high else c.onLime
+                        DashCard("Money", "${month.month.getDisplayName(TextStyle.FULL, Locale.getDefault())} ${month.year}", onOpen = { vm.setSection(Section.MONEY) }) {
+                            // Prominent Remaining Balance banner inside the Dashboard Money Card
+                            Row(
+                                Modifier.fillMaxWidth().clip(RoundedCornerShape(18.dp)).background(balanceBg)
+                                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                                    Text(
+                                        "Remaining balance",
+                                        fontSize = 11.sp,
+                                        fontWeight = FontWeight.Medium,
+                                        color = balanceFg.copy(alpha = 0.75f),
+                                    )
+                                    Text(
+                                        formatSignedMoney(remaining, cur),
+                                        fontSize = if (r.isCompactWidth) 22.sp else 26.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = (-0.6).sp,
+                                        color = balanceFg,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                    )
+                                }
+                                val badgeText = when {
+                                    remainingPct != null && remaining >= 0 -> "$remainingPct% left"
+                                    remainingPct != null -> "Over budget"
+                                    spent > 0 -> "No income logged"
+                                    else -> "Ready"
+                                }
+                                Box(
+                                    Modifier.clip(CircleShape).background(balanceFg.copy(alpha = 0.12f))
+                                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                                ) {
+                                    Text(badgeText, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = balanceFg, maxLines = 1)
+                                }
+                            }
+
+                            Spacer(Modifier.height(8.dp))
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 MiniStat(Modifier.weight(1f), "Income", formatMoney(income, cur), c.low)
                                 MiniStat(Modifier.weight(1f), "Spent", formatMoney(spent, cur), c.high)
@@ -219,7 +265,14 @@ fun DashboardScreen(vm: MainViewModel, onSettings: () -> Unit) {
                                 }
                             }
                             Text("Spending, last 7 days", fontSize = 12.sp, color = c.inkTertiary, modifier = Modifier.padding(top = 12.dp, bottom = 6.dp))
-                            BarChart(spentByDay, dayLabels, c.voiceSecondary.copy(alpha = 0.55f), c.voiceSecondary, height = 80.dp)
+                            LineAreaChart(
+                                values = spentByDay,
+                                labels = dayLabels,
+                                lineColor = c.high,
+                                height = 84.dp,
+                                interactive = false,
+                                compact = true,
+                            )
                         }
                     }
 
@@ -233,7 +286,7 @@ fun DashboardScreen(vm: MainViewModel, onSettings: () -> Unit) {
                         moneyCard()
                     }
 
-                    // Workout
+                    // Workout (Active minutes shown as a smooth line/area graph)
                     DashCard("Workout", if (live != null) "${live!!.type.emoji} ${live!!.type.name} in progress" else "$streak-day streak · %.1f km · %.0f kcal this week".format(weekKm, weekKcal), onOpen = { vm.setSection(Section.WORKOUT) }) {
                         BoxWithConstraints(Modifier.fillMaxWidth()) {
                             val ringSz = if (maxWidth < 300.dp) 82.dp else 96.dp
@@ -246,7 +299,16 @@ fun DashboardScreen(vm: MainViewModel, onSettings: () -> Unit) {
                                     }
                                 }
                                 Spacer(Modifier.width(12.dp))
-                                BarChart(minutesByDay, dayLabels, c.sageTile, c.voiceSecondary, Modifier.weight(1f), height = 80.dp)
+                                LineAreaChart(
+                                    values = minutesByDay,
+                                    labels = dayLabels,
+                                    lineColor = c.voiceSecondary,
+                                    modifier = Modifier.weight(1f),
+                                    height = 84.dp,
+                                    goalLine = goal.toDouble(),
+                                    interactive = false,
+                                    compact = true,
+                                )
                             }
                         }
                     }

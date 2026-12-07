@@ -208,6 +208,38 @@ export interface VaultShareCreateResponse {
   error?: string;
 }
 
+export interface BudgetRecommendation {
+  category: string;
+  currentSpent: number;
+  suggestedBudget: number;
+  reason: string;
+}
+
+export interface SavingTip {
+  title: string;
+  detail: string;
+  potentialSaving: string;
+}
+
+export interface MoneyAdviceResponse {
+  year: number;
+  month: number;
+  monthLabel: string;
+  totalSpent: number;
+  totalIncome: number;
+  remaining: number;
+  expenseCount: number;
+  headline: string;
+  summary: string;
+  healthScore: number;
+  estimatedMonthlySavings: number;
+  topFindings: string[];
+  budgetRecommendations: BudgetRecommendation[];
+  savingTips: SavingTip[];
+  engine: string;
+  isOfflineFallback: boolean;
+}
+
 export interface AppState {
   workspace: Workspace;
   settings: Settings;
@@ -318,4 +350,17 @@ export function formatBytes(bytes: number): string {
   if (bytes >= 1_048_576) return `${(bytes / 1_048_576).toFixed(1)} MB`;
   if (bytes >= 1024) return `${Math.round(bytes / 1024)} KB`;
   return `${bytes} B`;
+}
+
+export function formatMoney(amount: number, sym: string): string {
+  const abs = Math.abs(amount);
+  const whole = Math.abs(abs - Math.round(abs)) < 0.005;
+  const formatted = whole
+    ? Math.round(abs).toLocaleString()
+    : abs.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  return `${sym}${formatted}`;
+}
+
+export function formatSignedMoney(amount: number, sym: string): string {
+  return `${amount < 0 ? "-" : ""}${formatMoney(amount, sym)}`;
 }

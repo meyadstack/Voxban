@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.PersistableBundle
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -26,6 +27,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.Fingerprint
@@ -42,6 +44,7 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Timer
+import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.VisibilityOff
 import androidx.compose.material.icons.rounded.Wifi
@@ -73,6 +76,8 @@ import com.voicekanban.app.data.PasswordEntry
 import com.voicekanban.app.data.newId
 import com.voicekanban.app.security.ActivePasswordShare
 import com.voicekanban.app.security.BiometricGate
+import com.voicekanban.app.security.GoogleCsvParseResult
+import com.voicekanban.app.security.GooglePasswordCsv
 import com.voicekanban.app.security.PasswordShareManager
 import com.voicekanban.app.security.ReceiveShareResult
 import com.voicekanban.app.security.ShareMode
@@ -83,8 +88,10 @@ import com.voicekanban.app.ui.components.AiAvatar
 import com.voicekanban.app.ui.components.AvatarMood
 import com.voicekanban.app.ui.components.Chip
 import com.voicekanban.app.ui.theme.VK
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 private val TILE_COLORS = listOf(0xFFEAFF87, 0xFFC8F2DC, 0xFFCFE6FF, 0xFFE3DAFF, 0xFFFFDCC7, 0xFFFFD6E2)
 
@@ -101,6 +108,51 @@ fun VaultScreen(vm: MainViewModel) {
     var editing by remember { mutableStateOf<PasswordEntry?>(null) }
     var sharingEntry by remember { mutableStateOf<PasswordEntry?>(null) }
     var scanShareOpen by remember { mutableStateOf(false) }
+    var pendingGoogleImport by remember { mutableStateOf<GoogleCsvParseResult?>(null) }
+    var confirmGoogleExport by remember { mutableStateOf(false) }
+    val scope = rememberCoroutineScope()
+
+    val openGoogleCsvLauncher = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        uri ?: return@rememberLauncherForActivityResult
+        scope.launch {
+            runCatching {
+                val raw = withContext(Dispatchers.IO) {
+                    ctx.contentResolver.openInputStream(uri)?.use { it.readBytes().toString(Charsets.UTF_8) }
+                        ?: error("Unable to open the selected file.")
+                }
+                withContext(Dispatchers.Default) { GooglePasswordCsv.parse(raw) }
+            }.onSuccess { parsed ->
+                if (parsed.entries.isEmpty()) {
+                    vm.showToast(ToastKind.ERROR, "No passwords found in CSV", "Check that this is a Google Passwords export file.")
+                } else {
+                    pendingGoogleImport = parsed
+                }
+            }.onFailure { err ->
+                vm.showToast(ToastKind.ERROR, "Could not read CSV file", err.message)
+            }
+        }
+    }
+
+    val saveGoogleCsvLauncher = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("text/csv")) { uri ->
+        uri ?: return@rememberLauncherForActivityResult
+        scope.launch {
+            runCatching {
+                val csv = withContext(Dispatchers.Default) { vm.exportGooglePasswordsCsv() }
+                withContext(Dispatchers.IO) {
+                    ctx.contentResolver.openOutputStream(uri, "wt")?.use { it.write(csv.toByteArray(Charsets.UTF_8)) }
+                        ?: error("Unable to write to the selected location.")
+                }
+            }.onSuccess {
+                vm.showToast(
+                    ToastKind.SUCCESS,
+                    "Exported ${vault.size} login${if (vault.size == 1) "" else "s"} for Google Passwords",
+                    "Delete the plain-text CSV after importing it into Chrome.",
+                )
+            }.onFailure { err ->
+                vm.showToast(ToastKind.ERROR, "Export failed", err.message)
+            }
+        }
+    }
 
     fun unlock() {
         val act = ctx.findFragmentActivity()
@@ -145,6 +197,17 @@ fun VaultScreen(vm: MainViewModel) {
         val r = VK.responsive
         LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(start = r.gutter, end = r.gutter, bottom = 24.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
             item { AutofillCard() }
+            item {
+                GooglePasswordsCard(
+                    vaultCount = vault.size,
+                    onImport = {
+                        openGoogleCsvLauncher.launch(
+                            arrayOf("text/csv", "text/comma-separated-values", "application/csv", "text/plain", "*/*"),
+                        )
+                    },
+                    onExport = { confirmGoogleExport = true },
+                )
+            }
             if (vault.isEmpty()) item {
                 Column(Modifier.fillMaxWidth().padding(top = 24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     AiAvatar(AvatarMood.IDLE, Modifier.size(110.dp), interactive = true)
@@ -189,6 +252,255 @@ fun VaultScreen(vm: MainViewModel) {
     editing?.let { e -> EntryEditor(vm, e, onDismiss = { editing = null }) }
     sharingEntry?.let { e -> SharePasswordQrSheet(e, onDismiss = { sharingEntry = null }) }
     if (scanShareOpen) ReceivePasswordQrSheet(vm, onDismiss = { scanShareOpen = false })
+    pendingGoogleImport?.let { parsed ->
+        GoogleCsvImportSheet(
+            parsed = parsed,
+            existingVault = vault,
+            onConfirmImport = {
+                val result = vm.importVaultEntries(parsed.entries)
+                val detail = buildList {
+                    if (result.duplicateCount > 0) add("${result.duplicateCount} duplicate${if (result.duplicateCount == 1) "" else "s"} skipped")
+                    if (parsed.skippedEmpty > 0) add("${parsed.skippedEmpty} empty row${if (parsed.skippedEmpty == 1) "" else "s"} skipped")
+                    add("existing logins preserved")
+                }.joinToString(" · ")
+                vm.showToast(
+                    ToastKind.SUCCESS,
+                    if (result.toAdd.isEmpty()) "All logins were already in Vault"
+                    else "Imported ${result.toAdd.size} password${if (result.toAdd.size == 1) "" else "s"}",
+                    detail,
+                )
+                pendingGoogleImport = null
+            },
+            onDismiss = { pendingGoogleImport = null },
+        )
+    }
+    if (confirmGoogleExport) {
+        GoogleCsvExportSheet(
+            count = vault.size,
+            onConfirmExport = {
+                confirmGoogleExport = false
+                saveGoogleCsvLauncher.launch("voxban-google-passwords-${java.time.LocalDate.now()}.csv")
+            },
+            onDismiss = { confirmGoogleExport = false },
+        )
+    }
+}
+
+/** Quick card for importing from or exporting to Google Password Manager (.csv). */
+@Composable
+private fun GooglePasswordsCard(
+    vaultCount: Int,
+    onImport: () -> Unit,
+    onExport: () -> Unit,
+) {
+    val c = VK.colors
+    val compact = VK.responsive.isCompactWidth
+    Column(
+        Modifier.fillMaxWidth().clip(RoundedCornerShape(22.dp)).background(c.raised)
+            .border(1.dp, c.border, RoundedCornerShape(22.dp)).padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Text("Google Password Manager", style = MaterialTheme.typography.titleSmall, color = c.ink)
+            Text(
+                "Import your saved passwords from Chrome / Google Passwords CSV, or export your Vault to Google format.",
+                fontSize = 12.sp,
+                color = c.inkSecondary,
+            )
+        }
+        Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(
+                onClick = onImport,
+                modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = c.limeTile, contentColor = c.onLime),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+            ) {
+                Icon(Icons.Rounded.Upload, null, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    if (compact) "Import CSV" else "Import Google",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            OutlinedButton(
+                onClick = onExport,
+                enabled = vaultCount > 0,
+                modifier = Modifier.weight(1f).heightIn(min = 44.dp),
+                shape = CircleShape,
+                border = BorderStroke(1.dp, c.buttonBorder),
+                contentPadding = PaddingValues(horizontal = 10.dp, vertical = 8.dp),
+            ) {
+                Icon(Icons.Rounded.Download, null, tint = if (vaultCount > 0) c.ink else c.inkTertiary, modifier = Modifier.size(16.dp))
+                Spacer(Modifier.width(5.dp))
+                Text(
+                    if (compact) "Export CSV" else "Export Google",
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = if (vaultCount > 0) c.ink else c.inkTertiary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GoogleCsvImportSheet(
+    parsed: GoogleCsvParseResult,
+    existingVault: List<PasswordEntry>,
+    onConfirmImport: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val c = VK.colors
+    val plan = remember(parsed, existingVault) { GooglePasswordCsv.planMerge(existingVault, parsed.entries) }
+
+    AppSheet(
+        title = "Import from Google Passwords",
+        subtitle = "Existing ${existingVault.size} Vault login${if (existingVault.size == 1) "" else "s"} stay untouched",
+        onDismiss = onDismiss,
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(top = 6.dp).clip(RoundedCornerShape(20.dp))
+                .background(c.lowSoft).border(1.dp, c.low.copy(alpha = 0.28f), RoundedCornerShape(20.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                "${plan.toAdd.size} new password${if (plan.toAdd.size == 1) "" else "s"} ready to import",
+                style = MaterialTheme.typography.titleMedium,
+                color = c.ink,
+            )
+            Text(
+                buildList {
+                    add("${parsed.entries.size} total found in CSV")
+                    if (plan.duplicateCount > 0) add("${plan.duplicateCount} already in Vault (will skip)")
+                    if (parsed.skippedEmpty > 0) add("${parsed.skippedEmpty} blank row${if (parsed.skippedEmpty == 1) "" else "s"} ignored")
+                }.joinToString(" · "),
+                fontSize = 12.sp,
+                color = c.inkSecondary,
+            )
+        }
+
+        if (plan.toAdd.isNotEmpty()) {
+            Text("Preview", style = MaterialTheme.typography.labelLarge, color = c.ink, modifier = Modifier.padding(top = 12.dp, bottom = 6.dp))
+            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                plan.toAdd.take(6).forEach { e ->
+                    Row(
+                        Modifier.fillMaxWidth().clip(RoundedCornerShape(14.dp)).background(c.raised)
+                            .border(1.dp, c.border, RoundedCornerShape(14.dp)).padding(horizontal = 12.dp, vertical = 9.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Column(Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(e.title, fontSize = 13.sp, fontWeight = FontWeight.SemiBold, color = c.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            Text(e.username.ifBlank { e.url.ifBlank { "No username" } }, fontSize = 11.sp, color = c.inkSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
+                        Text("••••••••", fontSize = 12.sp, color = c.inkTertiary, fontFamily = FontFamily.Monospace)
+                    }
+                }
+                if (plan.toAdd.size > 6) {
+                    Text(
+                        "+ ${plan.toAdd.size - 6} more login${if (plan.toAdd.size - 6 == 1) "" else "s"}",
+                        fontSize = 12.sp,
+                        color = c.inkTertiary,
+                        modifier = Modifier.padding(start = 4.dp),
+                    )
+                }
+            }
+        }
+
+        Text(
+            "Passwords will be encrypted immediately inside your device keystore. Your existing logins are never deleted or overwritten.",
+            fontSize = 11.sp,
+            color = c.inkTertiary,
+            modifier = Modifier.padding(top = 12.dp),
+        )
+
+        Row(Modifier.fillMaxWidth().padding(top = 14.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton(
+                onClick = onDismiss,
+                modifier = Modifier.weight(1f).height(48.dp),
+                shape = CircleShape,
+                border = BorderStroke(1.dp, c.buttonBorder),
+            ) { Text("Cancel", color = c.ink) }
+            Button(
+                onClick = onConfirmImport,
+                enabled = plan.toAdd.isNotEmpty(),
+                modifier = Modifier.weight(1.4f).height(48.dp),
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = c.ink, contentColor = c.raised),
+            ) {
+                Text(
+                    if (plan.toAdd.isEmpty()) "All duplicates" else "Import ${plan.toAdd.size} Login${if (plan.toAdd.size == 1) "" else "s"}",
+                    fontWeight = FontWeight.SemiBold,
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun GoogleCsvExportSheet(
+    count: Int,
+    onConfirmExport: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val c = VK.colors
+    AppSheet(
+        title = "Export to Google Passwords",
+        subtitle = "$count saved login${if (count == 1) "" else "s"} · standard Google Password Manager CSV",
+        onDismiss = onDismiss,
+    ) {
+        Column(
+            Modifier.fillMaxWidth().padding(top = 6.dp).clip(RoundedCornerShape(20.dp))
+                .background(c.dangerSoft).border(1.dp, c.danger.copy(alpha = 0.25f), RoundedCornerShape(20.dp))
+                .padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text("Security notice", style = MaterialTheme.typography.titleSmall, color = c.danger)
+            Text(
+                "Google Password Manager requires an unencrypted CSV file (name,url,username,password,note). Anyone who can read that file can see your passwords - delete the CSV right after importing it into Chrome or Google Passwords.",
+                fontSize = 12.sp,
+                color = c.ink,
+                lineHeight = 17.sp,
+            )
+        }
+        Column(
+            Modifier.fillMaxWidth().padding(top = 10.dp).clip(RoundedCornerShape(18.dp))
+                .background(c.surface).border(1.dp, c.border, RoundedCornerShape(18.dp)).padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text("How to import into Google Passwords", fontSize = 12.sp, fontWeight = FontWeight.SemiBold, color = c.ink)
+            Text(
+                "1. Open passwords.google.com or Chrome -> Settings -> Google Password Manager.\n2. Go to Settings -> Import passwords.\n3. Select the exported voxban-google-passwords CSV file.",
+                fontSize = 12.sp,
+                color = c.inkSecondary,
+                lineHeight = 17.sp,
+            )
+        }
+        Row(Modifier.fillMaxWidth().padding(top = 14.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            OutlinedButton(
+                onClick = onDismiss,
+                modifier = Modifier.weight(1f).height(48.dp),
+                shape = CircleShape,
+                border = BorderStroke(1.dp, c.buttonBorder),
+            ) { Text("Cancel", color = c.ink) }
+            Button(
+                onClick = onConfirmExport,
+                modifier = Modifier.weight(1.4f).height(48.dp),
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = c.ink, contentColor = c.raised),
+            ) {
+                Icon(Icons.Rounded.Download, null, modifier = Modifier.size(17.dp))
+                Spacer(Modifier.width(6.dp))
+                Text("Export CSV ($count)", fontWeight = FontWeight.SemiBold)
+            }
+        }
+    }
 }
 
 /** Displays a single-use encrypted QR code with live countdown & instant-burn status. */

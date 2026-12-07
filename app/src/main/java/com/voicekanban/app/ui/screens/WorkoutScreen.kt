@@ -17,6 +17,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
@@ -45,14 +46,16 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.voicekanban.app.data.WorkoutAnalytics
 import com.voicekanban.app.data.WorkoutReminder
+import com.voicekanban.app.data.WorkoutSession
 import com.voicekanban.app.data.WorkoutType
 import com.voicekanban.app.data.newId
 import com.voicekanban.app.fitness.LiveWorkout
 import com.voicekanban.app.fitness.WorkoutTracker
 import com.voicekanban.app.ui.MainViewModel
-import com.voicekanban.app.ui.components.BarChart
 import com.voicekanban.app.ui.components.Chip
+import com.voicekanban.app.ui.components.LineAreaChart
 import com.voicekanban.app.ui.components.ProgressRing
 import com.voicekanban.app.ui.components.Sparkline
 import com.voicekanban.app.ui.theme.ResponsiveContainer
@@ -62,8 +65,11 @@ import java.time.DayOfWeek
 import java.time.Instant
 import java.time.LocalDate
 import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 import java.time.format.TextStyle
 import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.roundToInt
 
 private fun Long.wDay(): LocalDate = Instant.ofEpochMilli(this).atZone(ZoneId.systemDefault()).toLocalDate()
 
@@ -76,6 +82,7 @@ fun WorkoutScreen(vm: MainViewModel) {
     val live by WorkoutTracker.live.collectAsState()
     val pending by vm.pendingWorkout.collectAsState()
     var editing by remember { mutableStateOf<WorkoutType?>(null) }
+    var inspectingWorkout by remember { mutableStateOf<WorkoutSession?>(null) }
     var confirmStop by remember { mutableStateOf(false) }
     var musicBrowserOpen by remember { mutableStateOf(false) }
     var musicInitialQuery by remember { mutableStateOf<String?>(null) }
@@ -100,6 +107,7 @@ fun WorkoutScreen(vm: MainViewModel) {
     val today = LocalDate.now()
     val week = (6 downTo 0).map { today.minusDays(it.toLong()) }
     val minutes = week.map { d -> app.workouts.filter { it.startedAt.wDay() == d }.sumOf { it.durationSec } / 60.0 }
+    val dailyGoal = app.types.firstOrNull { it.id == app.workoutReminder.typeId }?.goalMin ?: 30
     val typeCols = when {
         r.screenWidthDp >= 640 -> 3
         r.screenWidthDp < 300 -> 1
@@ -150,20 +158,50 @@ fun WorkoutScreen(vm: MainViewModel) {
                         }
                     }
 
-                    // Weekly chart
+                    // Weekly Active Minutes Graph (smooth line/area graph instead of bars)
                     Column(Modifier.fillMaxWidth().clip(RoundedCornerShape(24.dp)).background(c.raised).border(1.dp, c.border, RoundedCornerShape(24.dp)).padding(r.cardPadding)) {
-                        Text("Active minutes", style = MaterialTheme.typography.titleMedium, color = c.ink)
-                        Text("Last 7 days", fontSize = 12.sp, color = c.inkTertiary, modifier = Modifier.padding(bottom = 10.dp))
-                        BarChart(minutes, week.map { it.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.getDefault()) }, c.sageTile, c.voiceSecondary, height = 110.dp) { if (it > 0) "${it.toInt()}" else "" }
+                        val totalMin = minutes.sum()
+                        val avgMin = totalMin / 7.0
+                        Row(Modifier.fillMaxWidth().padding(bottom = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+                            Column(Modifier.weight(1f)) {
+                                Text("Active minutes", style = MaterialTheme.typography.titleMedium, color = c.ink)
+                                Text("Last 7 days · ${totalMin.roundToInt()} min total · tap any point", fontSize = 12.sp, color = c.inkTertiary)
+                            }
+                            Box(
+                                Modifier.clip(CircleShape).background(c.surface).border(1.dp, c.border, CircleShape)
+                                    .padding(horizontal = 10.dp, vertical = 4.dp),
+                            ) {
+                                Text("Avg ${avgMin.roundToInt()}m/d", fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = c.accentText)
+                            }
+                        }
+                        LineAreaChart(
+                            values = minutes,
+                            labels = week.map { it.dayOfWeek.getDisplayName(TextStyle.SHORT, Locale.getDefault()) },
+                            lineColor = c.voiceSecondary,
+                            height = 132.dp,
+                            goalLine = dailyGoal.toDouble(),
+                            goalLabel = "Goal ${dailyGoal} min",
+                            interactive = true,
+                            valueFormatter = { v -> "${v.roundToInt()} min" },
+                            valueLabel = { v -> if (v > 0.0) "${v.roundToInt()}m" else "" },
+                        )
                     }
 
                     ReminderCard(app.workoutReminder, app.types, onChange = { vm.setWorkoutReminder(it) }, open = reminderOpen)
 
-                    // History
-                    if (app.workouts.isNotEmpty()) Text("History", style = MaterialTheme.typography.titleMedium, color = c.ink, modifier = Modifier.padding(top = 4.dp))
+                    // History (clickable rows open full workout details sheet)
+                    if (app.workouts.isNotEmpty()) {
+                        Column(Modifier.padding(top = 4.dp)) {
+                            Text("History", style = MaterialTheme.typography.titleMedium, color = c.ink)
+                            Text("Tap any workout to view full details.", fontSize = 12.sp, color = c.inkTertiary)
+                        }
+                    }
                     app.workouts.take(30).forEach { s ->
                         Row(
-                            Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(c.raised).border(1.dp, c.border, RoundedCornerShape(20.dp)).padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 4.dp),
+                            Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp)).background(c.raised)
+                                .border(1.dp, c.border, RoundedCornerShape(20.dp))
+                                .clickable { inspectingWorkout = s }
+                                .padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 6.dp),
                             verticalAlignment = Alignment.CenterVertically,
                         ) {
                             Box(Modifier.size(42.dp).clip(RoundedCornerShape(14.dp)).background(c.surfaceWell), contentAlignment = Alignment.Center) { Text(s.emoji, fontSize = 20.sp) }
@@ -179,7 +217,8 @@ fun WorkoutScreen(vm: MainViewModel) {
                                     fontSize = 12.sp, color = c.inkSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis,
                                 )
                             }
-                            Icon(Icons.Rounded.DeleteOutline, "Delete workout", tint = c.inkTertiary, modifier = Modifier.size(40.dp).clip(CircleShape).clickable { vm.deleteWorkout(s.id) }.padding(10.dp))
+                            Icon(Icons.AutoMirrored.Rounded.KeyboardArrowRight, "View details", tint = c.inkTertiary, modifier = Modifier.size(20.dp))
+                            Icon(Icons.Rounded.DeleteOutline, "Delete workout", tint = c.inkTertiary, modifier = Modifier.size(38.dp).clip(CircleShape).clickable { vm.deleteWorkout(s.id) }.padding(9.dp))
                         }
                     }
                 }
@@ -195,6 +234,23 @@ fun WorkoutScreen(vm: MainViewModel) {
         )
     }
     editing?.let { t -> TypeEditor(vm, t, onDismiss = { editing = null }) }
+    inspectingWorkout?.let { session ->
+        WorkoutDetailSheet(
+            session = session,
+            allWorkouts = app.workouts,
+            types = app.types,
+            canStart = live == null,
+            onStartAgain = { type ->
+                inspectingWorkout = null
+                begin(type)
+            },
+            onDelete = {
+                vm.deleteWorkout(session.id)
+                inspectingWorkout = null
+            },
+            onDismiss = { inspectingWorkout = null },
+        )
+    }
     if (confirmStop) AlertDialog(
         onDismissRequest = { confirmStop = false },
         title = { Text("Finish workout?") },
@@ -205,6 +261,204 @@ fun WorkoutScreen(vm: MainViewModel) {
 }
 
 private val reminderOpen = mutableStateOf(false)
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun WorkoutDetailSheet(
+    session: WorkoutSession,
+    allWorkouts: List<WorkoutSession>,
+    types: List<WorkoutType>,
+    canStart: Boolean,
+    onStartAgain: (WorkoutType) -> Unit,
+    onDelete: () -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val c = VK.colors
+    val details = remember(session, allWorkouts, types) { WorkoutAnalytics.inspect(session, allWorkouts, types) }
+    val zone = ZoneId.systemDefault()
+    val startZdt = Instant.ofEpochMilli(session.startedAt).atZone(zone)
+    val endZdt = Instant.ofEpochMilli(details.endedAt).atZone(zone)
+    val dateStr = startZdt.format(DateTimeFormatter.ofPattern("EEEE, d MMMM yyyy"))
+    val timeFmt = DateTimeFormatter.ofPattern("h:mm a")
+    val timeWindow = "${startZdt.format(timeFmt)} - ${endZdt.format(timeFmt)}"
+    val goalPct = (details.goalProgress * 100f).roundToInt()
+
+    AppSheet(
+        title = "${session.emoji} ${session.name}",
+        subtitle = "$dateStr · $timeWindow",
+        onDismiss = onDismiss,
+    ) {
+        // Hero summary tile with goal progress ring and exact duration
+        Row(
+            Modifier.fillMaxWidth().padding(top = 6.dp).clip(RoundedCornerShape(24.dp))
+                .background(if (details.goalReached) c.limeTile else c.raised)
+                .border(1.dp, if (details.goalReached) Color.Transparent else c.border, RoundedCornerShape(24.dp))
+                .padding(16.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            val fg = if (details.goalReached) c.onLime else c.ink
+            val fgSub = if (details.goalReached) c.onLime.copy(alpha = 0.72f) else c.inkSecondary
+            ProgressRing(
+                progress = details.goalProgress,
+                size = 86.dp,
+                color = if (details.goalReached) Color(0xFF2E7A55) else c.voiceSecondary,
+                thickness = 9.dp,
+                track = if (details.goalReached) Color.White.copy(alpha = 0.55f) else c.surfaceWell,
+            ) {
+                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                    Text("$goalPct%", fontSize = 17.sp, fontWeight = FontWeight.Bold, color = fg)
+                    Text("goal", fontSize = 10.sp, color = fgSub)
+                }
+            }
+            Spacer(Modifier.width(16.dp))
+            Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                Text(
+                    WorkoutTracker.formatDuration(session.durationSec * 1000L),
+                    fontSize = 30.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = (-0.8).sp,
+                    color = fg,
+                )
+                Text(
+                    if (details.goalReached) "Daily goal reached (${details.goalMin} min target)"
+                    else "${(session.durationSec / 60.0).roundToInt()} of ${details.goalMin} min daily goal",
+                    fontSize = 12.sp,
+                    color = fgSub,
+                )
+                Text(
+                    "${details.intensityLabel} intensity · %.1f MET".format(details.met),
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = fgSub,
+                )
+            }
+        }
+
+        // Personal best / highlight badges
+        val badges = buildList {
+            if (details.goalReached) add("🎯 Goal achieved")
+            if (details.isLongestForType) add("🏆 Longest ${session.name}")
+            if (details.isFarthestForType) add("📍 Farthest distance")
+            if (details.isHighestCaloriesForType) add("🔥 Highest calories")
+        }
+        if (badges.isNotEmpty()) {
+            FlowRow(
+                Modifier.padding(top = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+                badges.forEach { badge ->
+                    Box(
+                        Modifier.clip(CircleShape).background(c.lowSoft)
+                            .padding(horizontal = 10.dp, vertical = 5.dp),
+                    ) {
+                        Text(badge, fontSize = 11.sp, fontWeight = FontWeight.SemiBold, color = c.low)
+                    }
+                }
+            }
+        }
+
+        // Complete metrics grid
+        Text("Session breakdown", style = MaterialTheme.typography.titleSmall, color = c.ink, modifier = Modifier.padding(top = 14.dp, bottom = 8.dp))
+        val metrics = buildList {
+            add(Triple("Duration", WorkoutTracker.formatDuration(session.durationSec * 1000L), "%.1f minutes".format(session.durationSec / 60.0)))
+            add(Triple("Calories burned", "%.0f kcal".format(session.calories), "%.1f kcal / min".format(details.caloriesPerMin)))
+            add(
+                Triple(
+                    "Distance",
+                    if (session.distanceM > 10.0) "%.2f km".format(details.distanceKm) else "Not tracked",
+                    if (session.distanceM > 10.0) "%,.0f meters".format(session.distanceM) else "Indoor or GPS off",
+                ),
+            )
+            add(
+                Triple(
+                    "Steps",
+                    if (session.steps > 0) "%,d".format(session.steps) else "Not tracked",
+                    details.stepsPerMin?.let { "%.0f steps / min".format(it) } ?: "No step sensor data",
+                ),
+            )
+            details.avgSpeedKmh?.let { spd ->
+                add(Triple("Average speed", "%.1f km/h".format(spd), "GPS average"))
+            }
+            details.formattedPace?.let { pace ->
+                add(Triple("Average pace", pace, "Time per kilometer"))
+            }
+            details.avgStrideMeters?.let { stride ->
+                add(Triple("Average stride", "%.2f m".format(stride), "Distance per step"))
+            }
+            add(Triple("Started", startZdt.format(timeFmt), relativeTime(session.startedAt)))
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            metrics.chunked(2).forEach { row ->
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    row.forEach { (label, value, sub) ->
+                        DetailMetricTile(Modifier.weight(1f), label, value, sub)
+                    }
+                    if (row.size == 1) Spacer(Modifier.weight(1f))
+                }
+            }
+        }
+
+        // Comparison against user's own history for this workout type
+        Column(
+            Modifier.fillMaxWidth().padding(top = 12.dp).clip(RoundedCornerShape(18.dp))
+                .background(c.surface).border(1.dp, c.border, RoundedCornerShape(18.dp)).padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Text(
+                "Session #${details.sameTypeOrdinal} of ${details.sameTypeCount} ${session.name} workout${if (details.sameTypeCount == 1) "" else "s"}",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = c.ink,
+            )
+            val diffMin = abs(details.durationDiffVsAvgSec) / 60
+            val diffText = when {
+                details.sameTypeCount < 2 -> "Complete more ${session.name} sessions to compare trends over time."
+                abs(details.durationDiffVsAvgSec) < 30 -> "Right on your average duration (${WorkoutTracker.formatDuration(details.avgDurationSecForType * 1000L)})."
+                details.durationDiffVsAvgSec > 0 -> "${if (diffMin > 0) "${diffMin}m" else "${details.durationDiffVsAvgSec}s"} longer than your average (${WorkoutTracker.formatDuration(details.avgDurationSecForType * 1000L)})."
+                else -> "${if (diffMin > 0) "${diffMin}m" else "${abs(details.durationDiffVsAvgSec)}s"} shorter than your average (${WorkoutTracker.formatDuration(details.avgDurationSecForType * 1000L)})."
+            }
+            Text(diffText, fontSize = 12.sp, color = c.inkSecondary)
+        }
+
+        // Bottom actions
+        Row(Modifier.fillMaxWidth().padding(top = 16.dp), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            Button(
+                onClick = onDelete,
+                modifier = Modifier.height(50.dp),
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = c.dangerSoft, contentColor = c.danger),
+            ) {
+                Icon(Icons.Rounded.DeleteOutline, "Delete workout")
+            }
+            val startType = details.type ?: WorkoutType(session.typeId, session.name, session.emoji)
+            Button(
+                onClick = { onStartAgain(startType) },
+                enabled = canStart,
+                modifier = Modifier.weight(1f).height(50.dp),
+                shape = CircleShape,
+                colors = ButtonDefaults.buttonColors(containerColor = c.ink, contentColor = c.raised),
+            ) {
+                Icon(Icons.Rounded.PlayArrow, null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(if (canStart) "Start ${session.name} again" else "Workout in progress", fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+            }
+        }
+    }
+}
+
+@Composable
+private fun DetailMetricTile(modifier: Modifier, label: String, value: String, sub: String) {
+    val c = VK.colors
+    Column(
+        modifier.clip(RoundedCornerShape(16.dp)).background(c.raised).border(1.dp, c.border, RoundedCornerShape(16.dp))
+            .padding(12.dp),
+    ) {
+        Text(label, fontSize = 11.sp, color = c.inkTertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(value, fontSize = 17.sp, fontWeight = FontWeight.SemiBold, color = c.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
+        Text(sub, fontSize = 11.sp, color = c.inkSecondary, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.padding(top = 2.dp))
+    }
+}
 
 @Composable
 private fun LiveCard(w: LiveWorkout, weightKg: Double, onPause: () -> Unit, onResume: () -> Unit, onStop: () -> Unit) {

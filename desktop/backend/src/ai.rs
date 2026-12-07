@@ -2,6 +2,7 @@ use crate::models::{
     new_id, now_ms, AppState, Board, Budget, CalendarReminder, Card, Note, Priority,
     ReminderRepeat, Stage, Transaction, TxType,
 };
+use chrono::{Datelike, Local, TimeZone, Weekday};
 use futures_util::StreamExt;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -1085,6 +1086,725 @@ async fn call_claude(key: &str, model: &str, sys: &str, prompt: &str) -> Result<
         .ok_or_else(|| "Empty Claude reply".to_string())
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BudgetRecommendation {
+    pub category: String,
+    pub current_spent: f64,
+    pub suggested_budget: f64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavingTip {
+    pub title: String,
+    pub detail: String,
+    pub potential_saving: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MoneyAdviceResponse {
+    pub year: i32,
+    pub month: u32,
+    pub month_label: String,
+    pub total_spent: f64,
+    pub total_income: f64,
+    pub remaining: f64,
+    pub expense_count: usize,
+    pub headline: String,
+    pub summary: String,
+    pub health_score: i32,
+    pub estimated_monthly_savings: f64,
+    pub top_findings: Vec<String>,
+    pub budget_recommendations: Vec<BudgetRecommendation>,
+    pub saving_tips: Vec<SavingTip>,
+    pub engine: String,
+    pub is_offline_fallback: bool,
+}
+
+fn month_name(month: u32) -> &'static str {
+    match month {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        12 => "December",
+        _ => "Month",
+    }
+}
+
+fn fmt_money(amount: f64, sym: &str) -> String {
+    let abs = amount.abs();
+    let num = if (abs - abs.round()).abs() < 0.005 {
+        format!("{:.0}", abs)
+    } else {
+        format!("{:.2}", abs)
+    };
+    if amount < 0.0 {
+        format!("-{sym}{num}")
+    } else {
+        format!("{sym}{num}")
+    }
+}
+
+fn round_friendly_budget(value: f64) -> f64 {
+    if value <= 0.0 {
+        0.0
+    } else if value < 50.0 {
+        (value / 5.0).ceil() * 5.0
+    } else if value < 500.0 {
+        (value / 10.0).ceil() * 10.0
+    } else if value < 5000.0 {
+        (value / 50.0).ceil() * 50.0
+    } else {
+        (value / 100.0).ceil() * 100.0
+    }
+}
+
+struct CatAggregate {
+    category: String,
+    amount: f64,
+    count: usize,
+    share_pct: f64,
+    budget_limit: Option<f64>,
+}
+
+fn build_local_money_advice(
+    year: i32,
+    month: u32,
+    month_label: &str,
+    sym: &str,
+    income: f64,
+    spent: f64,
+    expense_count: usize,
+    weekday_spent: f64,
+    weekend_spent: f64,
+    cats: &[CatAggregate],
+    largest_expense: Option<(&str, f64)>,
+    engine_label: String,
+) -> MoneyAdviceResponse {
+    let remaining = income - spent;
+    let savings_rate = if income > 0.0 {
+        Some(((income - spent) / income) * 100.0)
+    } else {
+        None
+    };
+
+    let fixed_cats = ["Rent", "Bills", "Education", "Health"];
+    let is_fixed = |cat: &str| fixed_cats.iter().any(|f| f.eq_ignore_ascii_case(cat));
+
+    let over_budget: Vec<&CatAggregate> = cats
+        .iter()
+        .filter(|c| c.budget_limit.map(|lim| c.amount > lim).unwrap_or(false))
+        .collect();
+
+    let mut score: i32 = if spent <= 0.0 {
+        80
+    } else if let Some(rate) = savings_rate {
+        if rate >= 30.0 {
+            92
+        } else if rate >= 20.0 {
+            84
+        } else if rate >= 10.0 {
+            74
+        } else if rate >= 0.0 {
+            62
+        } else {
+            42
+        }
+    } else {
+        72
+    };
+    score -= (over_budget.len() as i32) * 8;
+    if cats.first().map(|c| c.share_pct > 55.0).unwrap_or(false) {
+        score -= 6;
+    }
+    score = score.clamp(20, 98);
+
+    let discretionary: f64 = cats.iter().filter(|c| !is_fixed(&c.category)).map(|c| c.amount).sum();
+    let est_savings = if spent <= 0.0 {
+        0.0
+    } else if discretionary > 0.0 {
+        round_friendly_budget(discretionary * 0.15)
+    } else {
+        round_friendly_budget(spent * 0.10)
+    };
+
+    let headline = if spent <= 0.0 {
+        format!("No expenses logged in {month_label}")
+    } else if income > 0.0 && remaining < 0.0 {
+        format!(
+            "Spending exceeded income by {} in {month_label}",
+            fmt_money(remaining.abs(), sym)
+        )
+    } else if !over_budget.is_empty() {
+        format!(
+            "{} categor{} went over budget in {month_label}",
+            over_budget.len(),
+            if over_budget.len() == 1 { "y" } else { "ies" }
+        )
+    } else if let Some(top) = cats.first().filter(|c| c.share_pct >= 40.0) {
+        format!(
+            "{} made up {:.0}% of your {month_label} spending",
+            top.category, top.share_pct
+        )
+    } else {
+        format!(
+            "You can save roughly {}/mo from your {month_label} habits",
+            fmt_money(est_savings, sym)
+        )
+    };
+
+    let mut summary = format!(
+        "In {month_label}, you spent {} across {expense_count} expense{}",
+        fmt_money(spent, sym),
+        if expense_count == 1 { "" } else { "s" }
+    );
+    if income > 0.0 {
+        summary.push_str(&format!(
+            " against {} income ({:.0}% savings rate).",
+            fmt_money(income, sym),
+            savings_rate.unwrap_or(0.0)
+        ));
+    } else {
+        summary.push('.');
+    }
+    if let Some(top) = cats.first() {
+        summary.push_str(&format!(
+            " Your top category was {} at {}.",
+            top.category,
+            fmt_money(top.amount, sym)
+        ));
+    }
+
+    let mut findings = Vec::new();
+    if let Some(top) = cats.first() {
+        findings.push(format!(
+            "{} led spending at {} ({:.0}% of total, {} transactions).",
+            top.category,
+            fmt_money(top.amount, sym),
+            top.share_pct,
+            top.count
+        ));
+    }
+    if !over_budget.is_empty() {
+        let names: Vec<String> = over_budget
+            .iter()
+            .map(|c| {
+                format!(
+                    "{} (+{})",
+                    c.category,
+                    fmt_money(c.amount - c.budget_limit.unwrap_or(0.0), sym)
+                )
+            })
+            .collect();
+        findings.push(format!("Over budget in {}.", names.join(", ")));
+    }
+    if weekday_spent + weekend_spent > 0.0 {
+        let wknd_daily = weekend_spent / 8.5;
+        let wkdy_daily = weekday_spent / 21.5;
+        if wknd_daily > wkdy_daily * 1.25 && weekend_spent > 0.0 {
+            findings.push(format!(
+                "Weekend spending ({}/day) ran higher than weekdays ({}/day).",
+                fmt_money(wknd_daily, sym),
+                fmt_money(wkdy_daily, sym)
+            ));
+        }
+    }
+    if let Some((label, amt)) = largest_expense {
+        findings.push(format!(
+            "Largest single expense was {} for {label}.",
+            fmt_money(amt, sym)
+        ));
+    }
+
+    let recs: Vec<BudgetRecommendation> = cats
+        .iter()
+        .take(4)
+        .filter(|c| c.amount > 0.0)
+        .map(|cat| {
+            let over = cat.budget_limit.map(|lim| cat.amount > lim).unwrap_or(false);
+            let target = if over {
+                cat.budget_limit.unwrap_or(0.0).max(cat.amount * 0.88)
+            } else if is_fixed(&cat.category) {
+                cat.amount * 0.98
+            } else if cat.share_pct >= 30.0 {
+                cat.amount * 0.82
+            } else {
+                cat.amount * 0.88
+            };
+            let rounded = round_friendly_budget(target);
+            let reason = if let Some(lim) = cat.budget_limit.filter(|_| over) {
+                format!(
+                    "Spent {} against your {} budget.",
+                    fmt_money(cat.amount, sym),
+                    fmt_money(lim, sym)
+                )
+            } else if cat.budget_limit.is_none() {
+                format!(
+                    "No limit set yet; capping at {} keeps spending predictable.",
+                    fmt_money(rounded, sym)
+                )
+            } else {
+                "Tighter target protects your monthly savings goal.".into()
+            };
+            BudgetRecommendation {
+                category: cat.category.clone(),
+                current_spent: cat.amount,
+                suggested_budget: rounded,
+                reason,
+            }
+        })
+        .collect();
+
+    let mut tips = Vec::new();
+    if let Some(disc) = cats.iter().find(|c| !is_fixed(&c.category)) {
+        let save = round_friendly_budget(disc.amount * 0.15);
+        tips.push(SavingTip {
+            title: format!("Use a weekly cap for {}", disc.category),
+            detail: format!(
+                "Split {} across 4 weeks so {} does not silently creep up mid-month.",
+                fmt_money(disc.amount * 0.85, sym),
+                disc.category
+            ),
+            potential_saving: format!("Save ~{}/mo", fmt_money(save, sym)),
+        });
+    }
+    if let Some(freq) = cats.iter().find(|c| c.count >= 5) {
+        let avg = freq.amount / (freq.count as f64);
+        let save = round_friendly_budget(avg * 2.0);
+        tips.push(SavingTip {
+            title: format!("Trim frequent {} purchases", freq.category),
+            detail: format!(
+                "You logged {} {} purchases averaging {} each. Skipping 2 each month builds steady savings.",
+                freq.count,
+                freq.category,
+                fmt_money(avg, sym)
+            ),
+            potential_saving: format!("Save ~{}/mo", fmt_money(save, sym)),
+        });
+    }
+    if income > 0.0 {
+        let target_save = round_friendly_budget(income * 0.20);
+        tips.push(SavingTip {
+            title: "Pay yourself first (20% rule)".into(),
+            detail: format!(
+                "Move {} into savings right when income lands and budget from the remainder.",
+                fmt_money(target_save, sym)
+            ),
+            potential_saving: format!("Target {}/mo", fmt_money(target_save, sym)),
+        });
+    } else {
+        tips.push(SavingTip {
+            title: "Log monthly income for exact savings tracking".into(),
+            detail: "Adding salary or side income unlocks accurate savings-rate coaching and budget ratios.".into(),
+            potential_saving: "Better visibility".into(),
+        });
+    }
+    if let Some(unb) = cats.iter().find(|c| c.budget_limit.is_none()) {
+        tips.push(SavingTip {
+            title: format!("Set a monthly budget for {}", unb.category),
+            detail: format!(
+                "{} ({}) has no limit set yet. Apply a budget above to spot overspending early.",
+                unb.category,
+                fmt_money(unb.amount, sym)
+            ),
+            potential_saving: "Prevent overruns".into(),
+        });
+    }
+
+    MoneyAdviceResponse {
+        year,
+        month,
+        month_label: month_label.to_string(),
+        total_spent: spent,
+        total_income: income,
+        remaining,
+        expense_count,
+        headline,
+        summary,
+        health_score: score,
+        estimated_monthly_savings: est_savings,
+        top_findings: findings.into_iter().take(4).collect(),
+        budget_recommendations: recs,
+        saving_tips: tips.into_iter().take(4).collect(),
+        engine: engine_label,
+        is_offline_fallback: true,
+    }
+}
+
+fn parse_money_advice_json(raw: &str, fallback: MoneyAdviceResponse, engine: String) -> MoneyAdviceResponse {
+    let stripped = strip_thinking_tags(raw);
+    let cleaned = stripped
+        .trim()
+        .trim_start_matches("```json")
+        .trim_start_matches("```JSON")
+        .trim_start_matches("```")
+        .trim_end_matches("```")
+        .trim();
+
+    let parsed = serde_json::from_str::<Value>(cleaned).ok().or_else(|| {
+        extract_balanced_objects(cleaned)
+            .into_iter()
+            .find_map(|obj| serde_json::from_str::<Value>(&obj).ok())
+    });
+
+    let Some(val) = parsed else {
+        if cleaned.len() >= 25 && !cleaned.starts_with('{') {
+            let lines: Vec<&str> = cleaned
+                .lines()
+                .map(|l| l.trim().trim_start_matches(['-', '*', '•', ' ']))
+                .filter(|l| !l.is_empty())
+                .collect();
+            let mut out = fallback;
+            if let Some(first) = lines.first() {
+                out.headline = first.chars().take(90).collect();
+            }
+            if !lines.is_empty() {
+                out.summary = lines.iter().take(4).copied().collect::<Vec<_>>().join(" ");
+            }
+            out.engine = engine;
+            out.is_offline_fallback = false;
+            return out;
+        }
+        return fallback;
+    };
+
+    let headline = val
+        .get("headline")
+        .or_else(|| val.get("title"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.headline.clone());
+    let summary = val
+        .get("summary")
+        .or_else(|| val.get("overview"))
+        .or_else(|| val.get("reply"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| fallback.summary.clone());
+    let health_score = val
+        .get("healthScore")
+        .and_then(|v| v.as_i64())
+        .map(|n| (n as i32).clamp(0, 100))
+        .unwrap_or(fallback.health_score);
+    let est_savings = val
+        .get("estimatedMonthlySavings")
+        .and_then(|v| v.as_f64())
+        .filter(|v| *v >= 0.0)
+        .unwrap_or(fallback.estimated_monthly_savings);
+
+    let findings: Vec<String> = val
+        .get("topFindings")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let recs: Vec<BudgetRecommendation> = val
+        .get("budgetRecommendations")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let cat = item.get("category")?.as_str()?.trim().to_string();
+                    let suggested = item.get("suggestedBudget")?.as_f64()?;
+                    if cat.is_empty() || suggested <= 0.0 {
+                        return None;
+                    }
+                    let cur = item.get("currentSpent").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    let reason = item
+                        .get("reason")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("Keeps this category balanced.")
+                        .trim()
+                        .to_string();
+                    Some(BudgetRecommendation {
+                        category: cat,
+                        current_spent: cur,
+                        suggested_budget: suggested,
+                        reason,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let tips: Vec<SavingTip> = val
+        .get("savingTips")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let title = item.get("title")?.as_str()?.trim().to_string();
+                    if title.is_empty() {
+                        return None;
+                    }
+                    let detail = item
+                        .get("detail")
+                        .or_else(|| item.get("description"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let potential = item
+                        .get("potentialSaving")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    Some(SavingTip {
+                        title,
+                        detail,
+                        potential_saving: potential,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    MoneyAdviceResponse {
+        year: fallback.year,
+        month: fallback.month,
+        month_label: fallback.month_label,
+        total_spent: fallback.total_spent,
+        total_income: fallback.total_income,
+        remaining: fallback.remaining,
+        expense_count: fallback.expense_count,
+        headline,
+        summary,
+        health_score,
+        estimated_monthly_savings: est_savings,
+        top_findings: if findings.is_empty() { fallback.top_findings } else { findings },
+        budget_recommendations: if recs.is_empty() { fallback.budget_recommendations } else { recs },
+        saving_tips: if tips.is_empty() { fallback.saving_tips } else { tips },
+        engine,
+        is_offline_fallback: false,
+    }
+}
+
+/// Reads the target month's expenses (defaults to last month) and asks the configured AI for budget & money-saving advice.
+pub async fn analyze_money_expenses(
+    state: &AppState,
+    keys: &HashMap<String, String>,
+    req_year: Option<i32>,
+    req_month: Option<u32>,
+) -> MoneyAdviceResponse {
+    let now = Local::now();
+    let (default_year, default_month) = if now.month() == 1 {
+        (now.year() - 1, 12u32)
+    } else {
+        (now.year(), now.month() - 1)
+    };
+    let year = req_year.unwrap_or(default_year);
+    let month = req_month.unwrap_or(default_month).clamp(1, 12);
+    let month_label = format!("{} {year}", month_name(month));
+    let sym = if state.settings.currency.trim().is_empty() {
+        "$"
+    } else {
+        state.settings.currency.trim()
+    };
+
+    let mut income = 0.0;
+    let mut spent = 0.0;
+    let mut expense_count = 0usize;
+    let mut weekday_spent = 0.0;
+    let mut weekend_spent = 0.0;
+    let mut cat_map: HashMap<String, (f64, usize)> = HashMap::new();
+    let mut expenses_in_month: Vec<&Transaction> = Vec::new();
+
+    for tx in &state.transactions {
+        let Some(dt) = Local.timestamp_millis_opt(tx.at).single() else { continue };
+        if dt.year() == year && dt.month() == month {
+            match tx.tx_type {
+                TxType::Income => income += tx.amount,
+                TxType::Expense => {
+                    spent += tx.amount;
+                    expense_count += 1;
+                    match dt.weekday() {
+                        Weekday::Sat | Weekday::Sun => weekend_spent += tx.amount,
+                        _ => weekday_spent += tx.amount,
+                    }
+                    let e = cat_map.entry(tx.category.clone()).or_insert((0.0, 0));
+                    e.0 += tx.amount;
+                    e.1 += 1;
+                    expenses_in_month.push(tx);
+                }
+            }
+        }
+    }
+
+    expenses_in_month.sort_by(|a, b| b.amount.partial_cmp(&a.amount).unwrap_or(std::cmp::Ordering::Equal));
+    let largest = expenses_in_month.first().map(|tx| {
+        let lbl = if tx.note.trim().is_empty() { tx.category.as_str() } else { tx.note.trim() };
+        (lbl, tx.amount)
+    });
+
+    let mut cats: Vec<CatAggregate> = cat_map
+        .into_iter()
+        .map(|(cat, (amt, count))| {
+            let lim = state
+                .budgets
+                .iter()
+                .find(|b| b.category.eq_ignore_ascii_case(&cat))
+                .map(|b| b.limit);
+            CatAggregate {
+                category: cat,
+                amount: amt,
+                count,
+                share_pct: if spent > 0.0 { (amt / spent) * 100.0 } else { 0.0 },
+                budget_limit: lim,
+            }
+        })
+        .collect();
+    cats.sort_by(|a, b| b.amount.partial_cmp(&a.amount).unwrap_or(std::cmp::Ordering::Equal));
+
+    if spent <= 0.0 {
+        return build_local_money_advice(
+            year, month, &month_label, sym, income, spent, expense_count,
+            weekday_spent, weekend_spent, &cats, largest,
+            "No expenses found".into(),
+        );
+    }
+
+    let user_name = if state.settings.user_name.trim().is_empty() {
+        String::new()
+    } else {
+        format!(" for {}", state.settings.user_name.trim())
+    };
+    let system_prompt = format!(
+        "You are Voxban's personal finance and budgeting coach{user_name}. \
+Analyze the user's real expenses from {month_label} and provide practical, specific suggestions to improve their monthly budget and save more money. \
+Keep numbers exact in currency {sym}. \
+Reply with ONLY valid JSON matching this structure (no code fences): \
+{{\"headline\":\"...\",\"healthScore\":75,\"summary\":\"...\",\"estimatedMonthlySavings\":200,\"topFindings\":[\"...\"],\"budgetRecommendations\":[{{\"category\":\"Food\",\"currentSpent\":500,\"suggestedBudget\":400,\"reason\":\"...\"}}],\"savingTips\":[{{\"title\":\"...\",\"detail\":\"...\",\"potentialSaving\":\"Save ~{sym}100/mo\"}}]}}. \
+Provide 2-4 topFindings, 2-4 budgetRecommendations using exact category names from the report, and 3-5 savingTips."
+    );
+
+    let cat_lines: Vec<String> = cats
+        .iter()
+        .map(|c| {
+            let b = c
+                .budget_limit
+                .map(|lim| format!(" | budget={}", fmt_money(lim, sym)))
+                .unwrap_or_else(|| " | no budget".into());
+            format!(
+                "- {}: {} ({:.0}%, {} items{b})",
+                c.category,
+                fmt_money(c.amount, sym),
+                c.share_pct,
+                c.count
+            )
+        })
+        .collect();
+    let top_lines: Vec<String> = expenses_in_month
+        .iter()
+        .take(5)
+        .map(|tx| {
+            if tx.note.trim().is_empty() {
+                format!("- {}: {}", tx.category, fmt_money(tx.amount, sym))
+            } else {
+                format!("- {}: {} ({})", tx.category, fmt_money(tx.amount, sym), tx.note.trim())
+            }
+        })
+        .collect();
+    let user_prompt = format!(
+        "Analyze my expenses for {month_label}:\n\
+- Currency: {sym}\n\
+- Income: {}\n\
+- Expenses: {} ({expense_count} items)\n\
+- Remaining: {}\n\
+- Weekday Spend: {} | Weekend Spend: {}\n\n\
+Category Breakdown:\n{}\n\n\
+Largest Expenses:\n{}",
+        fmt_money(income, sym),
+        fmt_money(spent, sym),
+        fmt_money(income - spent, sym),
+        fmt_money(weekday_spent, sym),
+        fmt_money(weekend_spent, sym),
+        cat_lines.join("\n"),
+        top_lines.join("\n"),
+    );
+
+    let engine = state.settings.engine.to_uppercase();
+    let fallback_engine = if engine == "GEMMA4" || engine == "ON_DEVICE" {
+        "Smart offline analysis (start Ollama Gemma 4 in Settings for local AI)".to_string()
+    } else {
+        format!("Smart offline analysis (add a {engine} key in Settings for cloud AI)")
+    };
+    let fallback = build_local_money_advice(
+        year, month, &month_label, sym, income, spent, expense_count,
+        weekday_spent, weekend_spent, &cats, largest, fallback_engine,
+    );
+
+    if engine == "GEMMA4" || engine == "ON_DEVICE" {
+        let model = if state.settings.gemma_model_id.trim().is_empty() {
+            "gemma4:e2b".to_string()
+        } else {
+            state.settings.gemma_model_id.trim().to_string()
+        };
+        if let Ok(raw) = call_ollama(&model, &system_prompt, &user_prompt).await {
+            return parse_money_advice_json(&raw, fallback, format!("Gemma 4 ({model})"));
+        }
+        return fallback;
+    }
+
+    let api_key = keys.get(&engine).map(|s| s.trim()).unwrap_or("");
+    if !api_key.is_empty() {
+        let model = state
+            .settings
+            .cloud_models
+            .get(&engine)
+            .cloned()
+            .unwrap_or_else(|| default_model(&engine).to_string());
+        let cloud_res = match engine.as_str() {
+            "GEMINI" => call_gemini(api_key, &model, &system_prompt, &user_prompt).await,
+            "OPENAI" => {
+                call_openai_compat(
+                    "https://api.openai.com/v1/chat/completions",
+                    api_key,
+                    &model,
+                    &system_prompt,
+                    &user_prompt,
+                )
+                .await
+            }
+            "OPENROUTER" => {
+                call_openai_compat(
+                    "https://openrouter.ai/api/v1/chat/completions",
+                    api_key,
+                    &model,
+                    &system_prompt,
+                    &user_prompt,
+                )
+                .await
+            }
+            "CLAUDE" => call_claude(api_key, &model, &system_prompt, &user_prompt).await,
+            _ => Err("Unknown engine".into()),
+        };
+        if let Ok(raw) = cloud_res {
+            return parse_money_advice_json(&raw, fallback, format!("{engine} ({model})"));
+        }
+    }
+
+    fallback
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1109,5 +1829,58 @@ mod tests {
         let (r4, c4) = parse_and_apply_json_actions(fenced_plus_prose, &mut st);
         assert_eq!(r4, "Added milk to your tasks.");
         assert_eq!(c4.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn money_advice_analyzes_target_month_and_parses_ai_json() {
+        let mut st = AppState::default();
+        let nov_mid = chrono::Local
+            .with_ymd_and_hms(2026, 11, 15, 12, 0, 0)
+            .single()
+            .unwrap()
+            .timestamp_millis();
+        st.transactions.push(Transaction {
+            id: "i1".into(),
+            amount: 3000.0,
+            tx_type: TxType::Income,
+            category: "Salary".into(),
+            note: "Paycheck".into(),
+            at: nov_mid,
+            created_at: nov_mid,
+        });
+        st.transactions.push(Transaction {
+            id: "e1".into(),
+            amount: 850.0,
+            tx_type: TxType::Expense,
+            category: "Food".into(),
+            note: "Restaurants".into(),
+            at: nov_mid,
+            created_at: nov_mid,
+        });
+        st.budgets.push(Budget {
+            category: "Food".into(),
+            limit: 600.0,
+        });
+
+        let keys = HashMap::new();
+        let advice = analyze_money_expenses(&st, &keys, Some(2026), Some(11)).await;
+        assert_eq!(advice.year, 2026);
+        assert_eq!(advice.month, 11);
+        assert_eq!(advice.total_spent, 850.0);
+        assert_eq!(advice.total_income, 3000.0);
+        assert_eq!(advice.remaining, 2150.0);
+        assert!(advice.is_offline_fallback);
+        assert!(!advice.top_findings.is_empty());
+        assert!(!advice.budget_recommendations.is_empty());
+        assert!(!advice.saving_tips.is_empty());
+
+        let parsed = parse_money_advice_json(
+            "```json\n{\"headline\":\"Cut dining spend\",\"healthScore\":77,\"summary\":\"Good savings rate overall.\",\"estimatedMonthlySavings\":180,\"topFindings\":[\"Food over limit\"],\"budgetRecommendations\":[{\"category\":\"Food\",\"currentSpent\":850,\"suggestedBudget\":650,\"reason\":\"Keep dining realistic\"}],\"savingTips\":[{\"title\":\"Cook at home\",\"detail\":\"Prep 3 dinners/week\",\"potentialSaving\":\"Save ~$150/mo\"}]}\n```",
+            advice,
+            "Gemini".into(),
+        );
+        assert!(!parsed.is_offline_fallback);
+        assert_eq!(parsed.health_score, 77);
+        assert_eq!(parsed.budget_recommendations[0].suggested_budget, 650.0);
     }
 }

@@ -25,6 +25,7 @@ import {
 import { api } from "./api";
 import { AssistantView } from "./components/AssistantView";
 import { BoardView } from "./components/BoardView";
+import { CHART_PALETTE, DonutChart, LineAreaChart, ProgressRing } from "./components/Charts";
 import { MarkdownChangelog } from "./components/MarkdownChangelog";
 import { FocusView, MoneyView, VaultView } from "./components/MoneyVaultFocusViews";
 import { NotesView } from "./components/NotesView";
@@ -33,7 +34,7 @@ import { SettingsView, SupportView } from "./components/SupportSettingsViews";
 import { VoxbanAvatar } from "./components/VoxbanAvatar";
 import { type MusicController, WorkoutMusicView } from "./components/WorkoutMusicView";
 import type { AppState, PairInfoResponse, ReleaseInfo, UpdateInstallProgress, WorkoutTrack } from "./types";
-import { formatBytes, stageColorHex } from "./types";
+import { formatBytes, formatMoney, formatSignedMoney, stageColorHex } from "./types";
 
 type Section = "HOME" | "BOARD" | "ASSISTANT" | "WORKOUT" | "NOTES" | "MONEY" | "VAULT" | "FOCUS" | "SUPPORT" | "SETTINGS";
 
@@ -375,6 +376,64 @@ export default function App() {
   const openCards = allCards.length - doneCards;
   const openReminders = state.calendarReminders.filter((r) => !r.done);
 
+  // Dashboard Money & Workout summaries
+  const sym = state.settings.currency || "$";
+  const nowDate = new Date();
+  const curYear = nowDate.getFullYear();
+  const curMonth = nowDate.getMonth();
+  const curMonthLabel = nowDate.toLocaleDateString(undefined, { month: "long", year: "numeric" });
+  const monthTx = state.transactions.filter((t) => {
+    const d = new Date(t.at);
+    return d.getFullYear() === curYear && d.getMonth() === curMonth;
+  });
+  const monthIncome = monthTx.filter((t) => t.type === "INCOME").reduce((s, t) => s + t.amount, 0);
+  const monthSpent = monthTx.filter((t) => t.type === "EXPENSE").reduce((s, t) => s + t.amount, 0);
+  const remainingBalance = monthIncome - monthSpent;
+  const remainingPct = monthIncome > 0 ? Math.round((remainingBalance / monthIncome) * 100) : null;
+
+  const catTotals = Object.entries(
+    monthTx
+      .filter((t) => t.type === "EXPENSE")
+      .reduce<Record<string, number>>((acc, t) => {
+        acc[t.category] = (acc[t.category] || 0) + t.amount;
+        return acc;
+      }, {}),
+  )
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 5);
+
+  const last7Days = Array.from({ length: 7 }, (_, i) => {
+    const d = new Date(curYear, curMonth, nowDate.getDate() - (6 - i));
+    return d;
+  });
+  const sameDay = (ms: number, target: Date) => {
+    const d = new Date(ms);
+    return (
+      d.getFullYear() === target.getFullYear() &&
+      d.getMonth() === target.getMonth() &&
+      d.getDate() === target.getDate()
+    );
+  };
+  const dayLabels = last7Days.map((d) => d.toLocaleDateString(undefined, { weekday: "narrow" }));
+  const spentLast7 = last7Days.map((d) =>
+    state.transactions
+      .filter((t) => t.type === "EXPENSE" && sameDay(t.at, d))
+      .reduce((s, t) => s + t.amount, 0),
+  );
+  const activeMinLast7 = last7Days.map((d) =>
+    state.workouts
+      .filter((w) => sameDay(w.startedAt, d))
+      .reduce((s, w) => s + w.durationSec, 0) / 60,
+  );
+  const todayMin = activeMinLast7[activeMinLast7.length - 1] ?? 0;
+  const workoutGoal = state.workoutTypes[0]?.goalMin || 30;
+  const weekStartMs = last7Days[0].getTime();
+  const weekKm =
+    state.workouts.filter((w) => w.startedAt >= weekStartMs).reduce((s, w) => s + w.distanceM, 0) / 1000;
+  const weekKcal = state.workouts
+    .filter((w) => w.startedAt >= weekStartMs)
+    .reduce((s, w) => s + w.calories, 0);
+
   return (
     <div className="min-h-screen flex" style={{ background: "var(--vk-bg)" }}>
       {/* Persistent audio element */}
@@ -511,6 +570,132 @@ export default function App() {
                   <div className="text-3xl font-bold">{state.downloadedWorkoutTracks.length}</div>
                   <div className="text-xs mt-1" style={{ color: "var(--vk-ink-2)" }}>Offline songs</div>
                 </button>
+              </div>
+
+              {/* Money (with Remaining Balance) & Workout (with Active Minutes Graph) */}
+              <div className="grid grid-cols-1 lg:grid-cols-2 gap-5">
+                <div className="vk-card p-5 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h3 className="font-semibold">Money</h3>
+                      <p className="text-xs" style={{ color: "var(--vk-ink-2)" }}>{curMonthLabel}</p>
+                    </div>
+                    <button onClick={() => setSection("MONEY")} className="text-xs underline bg-transparent border-0 cursor-pointer" style={{ color: "var(--vk-accent)" }}>
+                      Open money →
+                    </button>
+                  </div>
+
+                  {/* Prominent Remaining Balance Banner */}
+                  <div
+                    className="rounded-2xl px-4 py-3.5 flex items-center justify-between gap-3"
+                    style={{
+                      background: remainingBalance < 0 ? "var(--vk-danger-soft)" : "#EAFF87",
+                      color: remainingBalance < 0 ? "var(--vk-danger)" : "#1B201C",
+                    }}
+                  >
+                    <div className="min-w-0">
+                      <div className="text-[11px] font-medium opacity-75">Remaining balance</div>
+                      <div className="text-2xl font-bold tracking-tight truncate">
+                        {formatSignedMoney(remainingBalance, sym)}
+                      </div>
+                    </div>
+                    <span
+                      className="px-2.5 py-1 rounded-full text-[11px] font-semibold shrink-0"
+                      style={{
+                        background: remainingBalance < 0 ? "rgba(196,54,44,0.14)" : "rgba(27,32,28,0.1)",
+                      }}
+                    >
+                      {remainingPct !== null
+                        ? remainingBalance >= 0
+                          ? `${remainingPct}% left`
+                          : "Over budget"
+                        : monthSpent > 0
+                        ? "No income logged"
+                        : "Ready"}
+                    </span>
+                  </div>
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div className="vk-well p-3">
+                      <div className="text-[11px] flex items-center gap-1.5" style={{ color: "var(--vk-ink-2)" }}>
+                        <span className="w-2 h-2 rounded-full" style={{ background: "var(--vk-low)" }} /> Income
+                      </div>
+                      <div className="text-base font-semibold mt-0.5">{formatMoney(monthIncome, sym)}</div>
+                    </div>
+                    <div className="vk-well p-3">
+                      <div className="text-[11px] flex items-center gap-1.5" style={{ color: "var(--vk-ink-2)" }}>
+                        <span className="w-2 h-2 rounded-full" style={{ background: "var(--vk-danger)" }} /> Spent
+                      </div>
+                      <div className="text-base font-semibold mt-0.5">{formatMoney(monthSpent, sym)}</div>
+                    </div>
+                  </div>
+
+                  {catTotals.length > 0 && (
+                    <div className="flex items-center gap-4 pt-1">
+                      <DonutChart values={catTotals.map(([, v]) => v)} size={90} strokeWidth={11}>
+                        <span className="text-xs font-bold">
+                          {monthIncome > 0 ? `${Math.round((monthSpent / monthIncome) * 100)}%` : "-"}
+                        </span>
+                      </DonutChart>
+                      <div className="flex-1 min-w-0 space-y-1 text-xs">
+                        {catTotals.map(([cat, val], idx) => (
+                          <div key={cat} className="flex items-center justify-between gap-2">
+                            <span className="flex items-center gap-2 truncate" style={{ color: "var(--vk-ink-2)" }}>
+                              <span className="w-2 h-2 rounded-full shrink-0" style={{ background: CHART_PALETTE[idx % CHART_PALETTE.length] }} />
+                              <span className="truncate">{cat}</span>
+                            </span>
+                            <span className="font-semibold shrink-0">{formatMoney(val, sym)}</span>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  <div>
+                    <div className="text-[11px] mb-1.5" style={{ color: "var(--vk-ink-3)" }}>Spending, last 7 days</div>
+                    <LineAreaChart
+                      values={spentLast7}
+                      labels={dayLabels}
+                      color="var(--vk-danger)"
+                      height={92}
+                      compact
+                      interactive={false}
+                    />
+                  </div>
+                </div>
+
+                <div className="vk-card p-5 space-y-4">
+                  <div className="flex items-center justify-between">
+                    <div>
+                      <h3 className="font-semibold">Workout</h3>
+                      <p className="text-xs" style={{ color: "var(--vk-ink-2)" }}>
+                        {Math.round(activeMinLast7.reduce((a, b) => a + b, 0))} min · {weekKm.toFixed(1)} km · {Math.round(weekKcal)} kcal this week
+                      </p>
+                    </div>
+                    <button onClick={() => setSection("WORKOUT")} className="text-xs underline bg-transparent border-0 cursor-pointer" style={{ color: "var(--vk-accent)" }}>
+                      Open workout →
+                    </button>
+                  </div>
+
+                  <div className="flex items-center gap-4 pt-1">
+                    <ProgressRing progress={todayMin / workoutGoal} size={96} strokeWidth={10} color="#5AD28A">
+                      <span className="text-lg font-bold">{Math.round(todayMin)}</span>
+                      <span className="text-[10px]" style={{ color: "var(--vk-ink-3)" }}>of {workoutGoal} min</span>
+                    </ProgressRing>
+                    <div className="flex-1 min-w-0">
+                      <div className="text-[11px] mb-1" style={{ color: "var(--vk-ink-3)" }}>Active minutes (last 7 days)</div>
+                      <LineAreaChart
+                        values={activeMinLast7}
+                        labels={dayLabels}
+                        color="#5AD28A"
+                        height={102}
+                        goalLine={workoutGoal}
+                        compact
+                        interactive={false}
+                      />
+                    </div>
+                  </div>
+                </div>
               </div>
 
               {/* Cards row */}

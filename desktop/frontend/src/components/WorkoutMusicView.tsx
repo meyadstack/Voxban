@@ -1,6 +1,7 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   CheckCircle2,
+  ChevronRight,
   Download,
   FolderOpen,
   Heart,
@@ -13,10 +14,12 @@ import {
   SkipForward,
   Square,
   Trash2,
+  X,
 } from "lucide-react";
 import { api } from "../api";
-import type { AppState, WorkoutTrack } from "../types";
+import type { AppState, WorkoutSession, WorkoutTrack } from "../types";
 import { formatBytes, formatDuration, newId } from "../types";
+import { LineAreaChart, ProgressRing } from "./Charts";
 
 const VIBES = [
   { emoji: "🔥", label: "HIIT Energy", q: "high energy hiit workout music mix" },
@@ -50,10 +53,11 @@ interface Props {
 }
 
 export function WorkoutMusicView({ state, onSaveState, music, onReloadState }: Props) {
-  // Workout live timer
+  // Workout live timer & history inspection
   const [activeTypeId, setActiveTypeId] = useState<string | null>(null);
   const [elapsedSec, setElapsedSec] = useState(0);
   const [timerPaused, setTimerPaused] = useState(false);
+  const [selectedSession, setSelectedSession] = useState<WorkoutSession | null>(null);
 
   // Music browser
   const [tab, setTab] = useState<"SEARCH" | "DOWNLOADS" | "SAVED">("SEARCH");
@@ -148,6 +152,94 @@ export function WorkoutMusicView({ state, onSaveState, music, onReloadState }: P
   };
 
   const downloadedIds = new Set(state.downloadedWorkoutTracks.map((d) => d.track.videoId));
+
+  // Last 7 days active minutes graph data
+  const activeWeek = useMemo(() => {
+    const now = new Date();
+    const days = Array.from({ length: 7 }, (_, i) => new Date(now.getFullYear(), now.getMonth(), now.getDate() - (6 - i)));
+    const minutes = days.map((day) => {
+      const totalSec = state.workouts
+        .filter((w) => {
+          const d = new Date(w.startedAt);
+          return (
+            d.getFullYear() === day.getFullYear() &&
+            d.getMonth() === day.getMonth() &&
+            d.getDate() === day.getDate()
+          );
+        })
+        .reduce((s, w) => s + w.durationSec, 0);
+      return totalSec / 60;
+    });
+    const labels = days.map((d) => d.toLocaleDateString(undefined, { weekday: "short" }));
+    const totalMin = minutes.reduce((a, b) => a + b, 0);
+    return { minutes, labels, totalMin, avgMin: totalMin / 7 };
+  }, [state.workouts]);
+
+  const dailyGoal = state.workoutTypes[0]?.goalMin || 30;
+
+  const selectedDetails = useMemo(() => {
+    if (!selectedSession) return null;
+    const s = selectedSession;
+    const matchedType =
+      state.workoutTypes.find((t) => t.id === s.typeId) ??
+      state.workoutTypes.find((t) => t.name.toLowerCase() === s.name.toLowerCase());
+    const durSec = Math.max(0, s.durationSec);
+    const durMin = durSec / 60;
+    const endedAt = s.startedAt + durSec * 1000;
+    const goalMin = Math.max(1, matchedType?.goalMin ?? 30);
+    const goalProgress = durMin / goalMin;
+    const goalReached = durMin >= goalMin;
+    const distanceKm = s.distanceM / 1000;
+    const hasDistance = s.distanceM > 10 && durSec > 0;
+    const avgSpeedKmh = hasDistance ? distanceKm / (durSec / 3600) : null;
+    const avgPace = hasDistance && distanceKm > 0.01 ? durMin / distanceKm : null;
+    const formattedPace =
+      avgPace && avgPace > 0 && avgPace < 120
+        ? `${Math.floor(avgPace)}:${String(Math.floor((avgPace % 1) * 60)).padStart(2, "0")} /km`
+        : null;
+    const caloriesPerMin = durMin > 0 ? s.calories / durMin : 0;
+    const stepsPerMin = s.steps > 0 && durMin > 0 ? s.steps / durMin : null;
+    const avgStrideM = s.steps > 0 && s.distanceM > 10 ? s.distanceM / s.steps : null;
+    const met = matchedType?.met ?? 5.0;
+    const intensityLabel = met < 4 ? "Light" : met < 7 ? "Moderate" : "Hard";
+
+    const sameType = state.workouts
+      .filter((w) => w.typeId === s.typeId || w.name.toLowerCase() === s.name.toLowerCase())
+      .sort((a, b) => a.startedAt - b.startedAt);
+    const sameTypeCount = Math.max(1, sameType.length);
+    const sameTypeOrdinal = Math.max(1, sameType.findIndex((w) => w.id === s.id) + 1);
+    const avgDurSec =
+      sameType.length > 0
+        ? Math.round(sameType.reduce((acc, w) => acc + w.durationSec, 0) / sameType.length)
+        : durSec;
+    const diffVsAvgSec = durSec - avgDurSec;
+    const maxDur = Math.max(...sameType.map((w) => w.durationSec), durSec);
+    const maxDist = Math.max(...sameType.map((w) => w.distanceM), s.distanceM);
+    const maxCal = Math.max(...sameType.map((w) => w.calories), s.calories);
+
+    return {
+      matchedType,
+      endedAt,
+      goalMin,
+      goalProgress,
+      goalReached,
+      distanceKm,
+      avgSpeedKmh,
+      formattedPace,
+      caloriesPerMin,
+      stepsPerMin,
+      avgStrideM,
+      met,
+      intensityLabel,
+      sameTypeCount,
+      sameTypeOrdinal,
+      avgDurSec,
+      diffVsAvgSec,
+      isLongest: sameTypeCount >= 2 && durSec > 0 && durSec >= maxDur,
+      isFarthest: sameTypeCount >= 2 && s.distanceM > 50 && s.distanceM >= maxDist,
+      isHighestCal: sameTypeCount >= 2 && s.calories > 10 && s.calories >= maxCal,
+    };
+  }, [selectedSession, state.workouts, state.workoutTypes]);
 
   return (
     <div className="space-y-6">
@@ -551,6 +643,319 @@ export function WorkoutMusicView({ state, onSaveState, music, onReloadState }: P
           ))}
         </div>
       </div>
+
+      {/* Active Minutes Graph (smooth line/area graph instead of bars) */}
+      <div className="vk-card p-5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="font-semibold text-base">Active minutes</h3>
+            <p className="text-xs" style={{ color: "var(--vk-ink-2)" }}>
+              Last 7 days · {Math.round(activeWeek.totalMin)} min total · hover or click a point
+            </p>
+          </div>
+          <span
+            className="px-3 py-1 rounded-full text-xs font-semibold"
+            style={{ background: "var(--vk-surface)", border: "1px solid var(--vk-border)", color: "var(--vk-accent)" }}
+          >
+            Avg {Math.round(activeWeek.avgMin)}m / day
+          </span>
+        </div>
+        <LineAreaChart
+          values={activeWeek.minutes}
+          labels={activeWeek.labels}
+          color="#5AD28A"
+          height={155}
+          goalLine={dailyGoal}
+          goalLabel={`Goal ${dailyGoal} min`}
+          valueFormatter={(v) => `${Math.round(v)} min`}
+        />
+      </div>
+
+      {/* Clickable Workout History */}
+      <div className="vk-card p-5 space-y-3">
+        <div className="flex items-center justify-between">
+          <div>
+            <h3 className="font-semibold text-base">Workout History</h3>
+            <p className="text-xs" style={{ color: "var(--vk-ink-2)" }}>
+              {state.workouts.length > 0
+                ? "Click any workout session to inspect full details."
+                : "Finish a workout or sync with your phone to see history here."}
+            </p>
+          </div>
+          {state.workouts.length > 0 && (
+            <span className="text-xs font-medium" style={{ color: "var(--vk-ink-3)" }}>
+              {state.workouts.length} session{state.workouts.length === 1 ? "" : "s"}
+            </span>
+          )}
+        </div>
+        {state.workouts.length === 0 ? (
+          <p className="text-xs py-6 text-center" style={{ color: "var(--vk-ink-3)" }}>
+            No completed workouts yet.
+          </p>
+        ) : (
+          <div className="space-y-2">
+            {state.workouts.slice(0, 30).map((s) => (
+              <div
+                key={s.id}
+                onClick={() => setSelectedSession(s)}
+                className="p-3 rounded-2xl flex items-center gap-3 cursor-pointer hover:opacity-95 transition-opacity"
+                style={{ background: "var(--vk-surface)", border: "1px solid var(--vk-border)" }}
+              >
+                <div className="w-10 h-10 rounded-xl vk-well flex items-center justify-center text-xl shrink-0">
+                  {s.emoji}
+                </div>
+                <div className="flex-1 min-w-0">
+                  <div className="text-sm font-semibold truncate">{s.name}</div>
+                  <div className="text-xs truncate" style={{ color: "var(--vk-ink-2)" }}>
+                    {[
+                      new Date(s.startedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" }),
+                      formatDuration(s.durationSec),
+                      s.distanceM > 10 ? `${(s.distanceM / 1000).toFixed(2)} km` : null,
+                      s.steps > 0 ? `${s.steps.toLocaleString()} steps` : null,
+                      `${Math.round(s.calories)} kcal`,
+                    ]
+                      .filter(Boolean)
+                      .join(" · ")}
+                  </div>
+                </div>
+                <ChevronRight className="w-4 h-4 shrink-0" style={{ color: "var(--vk-ink-3)" }} />
+                <button
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSaveState({ ...state, workouts: state.workouts.filter((w) => w.id !== s.id) });
+                  }}
+                  className="p-2 rounded-full hover:bg-red-500/15 bg-transparent border-0 cursor-pointer shrink-0"
+                  title="Delete workout"
+                >
+                  <Trash2 className="w-4 h-4" style={{ color: "var(--vk-danger)" }} />
+                </button>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Full Workout Session Detail Modal */}
+      {selectedSession && selectedDetails && (
+        <div
+          onClick={() => setSelectedSession(null)}
+          className="fixed inset-0 z-50 bg-black/60 flex items-center justify-center p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="vk-card max-w-lg w-full max-h-[88vh] overflow-y-auto p-6 space-y-4 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h3 className="text-lg font-bold">
+                  {selectedSession.emoji} {selectedSession.name}
+                </h3>
+                <p className="text-xs mt-0.5" style={{ color: "var(--vk-ink-2)" }}>
+                  {new Date(selectedSession.startedAt).toLocaleDateString(undefined, {
+                    weekday: "long",
+                    day: "numeric",
+                    month: "long",
+                    year: "numeric",
+                  })}{" "}
+                  ·{" "}
+                  {new Date(selectedSession.startedAt).toLocaleTimeString(undefined, {
+                    hour: "numeric",
+                    minute: "2-digit",
+                  })}{" "}
+                  -{" "}
+                  {new Date(selectedDetails.endedAt).toLocaleTimeString(undefined, {
+                    hour: "numeric",
+                    minute: "2-digit",
+                  })}
+                </p>
+              </div>
+              <button
+                onClick={() => setSelectedSession(null)}
+                className="p-1.5 rounded-full hover:bg-black/10 bg-transparent border-0 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {/* Goal Progress Hero */}
+            <div
+              className="rounded-2xl p-4 flex items-center gap-4"
+              style={{
+                background: selectedDetails.goalReached ? "#EAFF87" : "var(--vk-surface)",
+                color: selectedDetails.goalReached ? "#1B201C" : "var(--vk-ink)",
+                border: selectedDetails.goalReached ? "none" : "1px solid var(--vk-border)",
+              }}
+            >
+              <ProgressRing
+                progress={selectedDetails.goalProgress}
+                size={84}
+                strokeWidth={9}
+                color={selectedDetails.goalReached ? "#204B37" : "#5AD28A"}
+                trackColor={selectedDetails.goalReached ? "rgba(255,255,255,0.55)" : "var(--vk-well)"}
+              >
+                <span className="text-base font-bold">{Math.round(selectedDetails.goalProgress * 100)}%</span>
+                <span className="text-[10px] opacity-70">goal</span>
+              </ProgressRing>
+              <div className="min-w-0 space-y-0.5">
+                <div className="text-3xl font-bold font-mono tracking-tight">
+                  {formatDuration(selectedSession.durationSec)}
+                </div>
+                <div className="text-xs opacity-75">
+                  {selectedDetails.goalReached
+                    ? `Daily goal reached (${selectedDetails.goalMin} min target)`
+                    : `${Math.round(selectedSession.durationSec / 60)} of ${selectedDetails.goalMin} min daily goal`}
+                </div>
+                <div className="text-[11px] font-medium opacity-70">
+                  {selectedDetails.intensityLabel} intensity · {selectedDetails.met.toFixed(1)} MET
+                </div>
+              </div>
+            </div>
+
+            {/* Personal Best Badges */}
+            {(selectedDetails.goalReached ||
+              selectedDetails.isLongest ||
+              selectedDetails.isFarthest ||
+              selectedDetails.isHighestCal) && (
+              <div className="flex flex-wrap gap-1.5">
+                {selectedDetails.goalReached && (
+                  <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold" style={{ background: "var(--vk-low-soft)", color: "var(--vk-low)" }}>
+                    🎯 Goal achieved
+                  </span>
+                )}
+                {selectedDetails.isLongest && (
+                  <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold" style={{ background: "var(--vk-low-soft)", color: "var(--vk-low)" }}>
+                    🏆 Longest {selectedSession.name}
+                  </span>
+                )}
+                {selectedDetails.isFarthest && (
+                  <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold" style={{ background: "var(--vk-low-soft)", color: "var(--vk-low)" }}>
+                    📍 Farthest distance
+                  </span>
+                )}
+                {selectedDetails.isHighestCal && (
+                  <span className="px-2.5 py-1 rounded-full text-[11px] font-semibold" style={{ background: "var(--vk-low-soft)", color: "var(--vk-low)" }}>
+                    🔥 Highest calories
+                  </span>
+                )}
+              </div>
+            )}
+
+            {/* Complete Metrics Grid */}
+            <div className="grid grid-cols-2 gap-2.5">
+              <div className="vk-well p-3">
+                <div className="text-[11px]" style={{ color: "var(--vk-ink-3)" }}>Duration</div>
+                <div className="text-base font-semibold mt-0.5">{formatDuration(selectedSession.durationSec)}</div>
+                <div className="text-[11px]" style={{ color: "var(--vk-ink-2)" }}>
+                  {(selectedSession.durationSec / 60).toFixed(1)} minutes
+                </div>
+              </div>
+              <div className="vk-well p-3">
+                <div className="text-[11px]" style={{ color: "var(--vk-ink-3)" }}>Calories burned</div>
+                <div className="text-base font-semibold mt-0.5">{Math.round(selectedSession.calories)} kcal</div>
+                <div className="text-[11px]" style={{ color: "var(--vk-ink-2)" }}>
+                  {selectedDetails.caloriesPerMin.toFixed(1)} kcal / min
+                </div>
+              </div>
+              <div className="vk-well p-3">
+                <div className="text-[11px]" style={{ color: "var(--vk-ink-3)" }}>Distance</div>
+                <div className="text-base font-semibold mt-0.5">
+                  {selectedSession.distanceM > 10 ? `${selectedDetails.distanceKm.toFixed(2)} km` : "Not tracked"}
+                </div>
+                <div className="text-[11px]" style={{ color: "var(--vk-ink-2)" }}>
+                  {selectedSession.distanceM > 10
+                    ? `${Math.round(selectedSession.distanceM).toLocaleString()} meters`
+                    : "Indoor or GPS off"}
+                </div>
+              </div>
+              <div className="vk-well p-3">
+                <div className="text-[11px]" style={{ color: "var(--vk-ink-3)" }}>Steps</div>
+                <div className="text-base font-semibold mt-0.5">
+                  {selectedSession.steps > 0 ? selectedSession.steps.toLocaleString() : "Not tracked"}
+                </div>
+                <div className="text-[11px]" style={{ color: "var(--vk-ink-2)" }}>
+                  {selectedDetails.stepsPerMin
+                    ? `${Math.round(selectedDetails.stepsPerMin)} steps / min`
+                    : "No step sensor data"}
+                </div>
+              </div>
+              {selectedDetails.avgSpeedKmh !== null && (
+                <div className="vk-well p-3">
+                  <div className="text-[11px]" style={{ color: "var(--vk-ink-3)" }}>Average speed</div>
+                  <div className="text-base font-semibold mt-0.5">{selectedDetails.avgSpeedKmh.toFixed(1)} km/h</div>
+                  <div className="text-[11px]" style={{ color: "var(--vk-ink-2)" }}>GPS average</div>
+                </div>
+              )}
+              {selectedDetails.formattedPace && (
+                <div className="vk-well p-3">
+                  <div className="text-[11px]" style={{ color: "var(--vk-ink-3)" }}>Average pace</div>
+                  <div className="text-base font-semibold mt-0.5">{selectedDetails.formattedPace}</div>
+                  <div className="text-[11px]" style={{ color: "var(--vk-ink-2)" }}>Time per kilometer</div>
+                </div>
+              )}
+              {selectedDetails.avgStrideM !== null && (
+                <div className="vk-well p-3">
+                  <div className="text-[11px]" style={{ color: "var(--vk-ink-3)" }}>Average stride</div>
+                  <div className="text-base font-semibold mt-0.5">{selectedDetails.avgStrideM.toFixed(2)} m</div>
+                  <div className="text-[11px]" style={{ color: "var(--vk-ink-2)" }}>Distance per step</div>
+                </div>
+              )}
+            </div>
+
+            {/* Session Trend Comparison */}
+            <div
+              className="p-3.5 rounded-2xl text-xs space-y-1"
+              style={{ background: "var(--vk-surface)", border: "1px solid var(--vk-border)" }}
+            >
+              <div className="font-semibold">
+                Session #{selectedDetails.sameTypeOrdinal} of {selectedDetails.sameTypeCount} {selectedSession.name}{" "}
+                workout{selectedDetails.sameTypeCount === 1 ? "" : "s"}
+              </div>
+              <div style={{ color: "var(--vk-ink-2)" }}>
+                {selectedDetails.sameTypeCount < 2
+                  ? `Complete more ${selectedSession.name} workouts to compare duration trends.`
+                  : Math.abs(selectedDetails.diffVsAvgSec) < 30
+                  ? `Right on your average duration (${formatDuration(selectedDetails.avgDurSec)}).`
+                  : selectedDetails.diffVsAvgSec > 0
+                  ? `${Math.max(1, Math.round(selectedDetails.diffVsAvgSec / 60))} min longer than your average (${formatDuration(selectedDetails.avgDurSec)}).`
+                  : `${Math.max(1, Math.round(Math.abs(selectedDetails.diffVsAvgSec) / 60))} min shorter than your average (${formatDuration(selectedDetails.avgDurSec)}).`}
+              </div>
+            </div>
+
+            {/* Bottom Actions */}
+            <div className="flex items-center gap-2 pt-1">
+              <button
+                onClick={() => {
+                  onSaveState({
+                    ...state,
+                    workouts: state.workouts.filter((w) => w.id !== selectedSession.id),
+                  });
+                  setSelectedSession(null);
+                }}
+                className="px-4 py-2.5 rounded-full text-xs font-semibold cursor-pointer border-0 inline-flex items-center gap-1.5"
+                style={{ background: "var(--vk-danger-soft)", color: "var(--vk-danger)" }}
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Delete
+              </button>
+              <button
+                onClick={() => {
+                  const typeId = selectedDetails.matchedType?.id ?? state.workoutTypes[0]?.id;
+                  if (typeId) {
+                    setActiveTypeId(typeId);
+                    setElapsedSec(0);
+                    setTimerPaused(false);
+                  }
+                  setSelectedSession(null);
+                }}
+                disabled={Boolean(activeType)}
+                className="vk-btn-lime flex-1 py-2.5 text-xs cursor-pointer inline-flex items-center justify-center gap-1.5 disabled:opacity-50"
+              >
+                <Play className="w-3.5 h-3.5" />{" "}
+                {activeType ? "Workout in progress" : `Start ${selectedSession.name} again`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

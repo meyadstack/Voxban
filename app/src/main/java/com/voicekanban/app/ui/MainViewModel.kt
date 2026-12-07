@@ -560,6 +560,23 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         st.copy(budgets = st.budgets.filterNot { it.category.equals(category, true) } + listOfNotNull(limit?.takeIf { it > 0 }?.let { com.voicekanban.app.data.Budget(category, it) }))
     }
 
+    /** Runs AI budget & money-saving analysis on [targetMonth] expenses (defaults to last month). */
+    suspend fun analyzeExpenses(
+        targetMonth: java.time.YearMonth = java.time.YearMonth.now().minusMonths(1),
+    ): com.voicekanban.app.data.AiExpenseAdvice {
+        val st = state.value
+        val s = st.settings
+        return Assistant.analyzeExpenses(
+            context = getApplication(),
+            transactions = st.transactions,
+            budgets = st.budgets,
+            currency = currency,
+            settings = s,
+            apiKey = keyFor(s.engine),
+            targetMonth = targetMonth,
+        )
+    }
+
     // ------------------------------------------------------------ workouts
 
     /** A workout the user asked to start from a notification (the screen asks for permissions first). */
@@ -742,6 +759,18 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
         val n = e.copy(updatedAt = System.currentTimeMillis())
         if (list.any { it.id == n.id }) list.map { if (it.id == n.id) n else it } else listOf(n) + list
     }
+
+    /** Merges imported logins (e.g. from Google Passwords CSV) into the Vault without removing or overwriting existing entries. */
+    fun importVaultEntries(incoming: List<PasswordEntry>): com.voicekanban.app.security.VaultMergePlan {
+        val plan = com.voicekanban.app.security.GooglePasswordCsv.planMerge(repo.vault.value, incoming)
+        if (plan.toAdd.isNotEmpty()) {
+            repo.updateVault { existing -> plan.toAdd + existing }
+        }
+        return plan
+    }
+
+    fun exportGooglePasswordsCsv(): String =
+        com.voicekanban.app.security.GooglePasswordCsv.export(repo.vault.value)
 
     fun deleteEntry(id: String) {
         val e = repo.vault.value.firstOrNull { it.id == id } ?: return

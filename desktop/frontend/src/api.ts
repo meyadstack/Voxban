@@ -3,6 +3,7 @@ import type {
   DownloadedTrack,
   GemmaDownloadProgress,
   GemmaStatusResponse,
+  MoneyAdviceResponse,
   PairInfoResponse,
   PasswordEntry,
   ReleaseInfo,
@@ -75,6 +76,11 @@ export const api = {
     req<{ reply: string; changes: string[]; engine: string; state: AppState }>("/api/ai/chat", {
       method: "POST",
       body: JSON.stringify({ prompt }),
+    }),
+  moneyAdvice: (year?: number, month?: number) =>
+    req<MoneyAdviceResponse>("/api/ai/money-advice", {
+      method: "POST",
+      body: JSON.stringify({ year, month }),
     }),
   gemmaStatus: () => req<GemmaStatusResponse>("/api/ai/gemma/status"),
   gemmaDownload: (model: string) =>

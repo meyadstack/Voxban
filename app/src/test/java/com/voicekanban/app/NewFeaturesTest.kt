@@ -399,6 +399,211 @@ class NewFeaturesTest {
         assertEquals("data:image/jpeg;base64,AAAA", roundTrip.images.first())
     }
 
+    // ------------------------------------------------------------ Money Graph, Expense Report, AI Advisor, Workout History & Data Safety
+
+    @Test
+    fun monthlyExpenseReportAndSixMonthTrendCalculateAccurately() {
+        val zone = ZoneId.of("UTC")
+        fun ms(y: Int, m: Int, d: Int) = LocalDate.of(y, m, d).atTime(12, 0).atZone(zone).toInstant().toEpochMilli()
+
+        val txs = listOf(
+            com.voicekanban.app.data.Transaction("t1", 3000.0, com.voicekanban.app.data.TxType.INCOME, "Salary", "Nov pay", at = ms(2026, 11, 1)),
+            com.voicekanban.app.data.Transaction("t2", 800.0, com.voicekanban.app.data.TxType.EXPENSE, "Food", "Dining", at = ms(2026, 11, 8)),
+            com.voicekanban.app.data.Transaction("t3", 200.0, com.voicekanban.app.data.TxType.EXPENSE, "Transport", "Metro", at = ms(2026, 11, 14)),
+            com.voicekanban.app.data.Transaction("t4", 3200.0, com.voicekanban.app.data.TxType.INCOME, "Salary", "Dec pay", at = ms(2026, 12, 1)),
+            com.voicekanban.app.data.Transaction("t5", 650.0, com.voicekanban.app.data.TxType.EXPENSE, "Food", "Team dinner", at = ms(2026, 12, 3)),
+            com.voicekanban.app.data.Transaction("t6", 550.0, com.voicekanban.app.data.TxType.EXPENSE, "Rent", "Studio", at = ms(2026, 12, 5)),
+        )
+        val budgets = listOf(com.voicekanban.app.data.Budget("Food", 500.0))
+
+        val report = com.voicekanban.app.data.MoneyAnalytics.buildMonthlyReport(
+            transactions = txs,
+            budgets = budgets,
+            month = java.time.YearMonth.of(2026, 12),
+            today = LocalDate.of(2026, 12, 10),
+            zone = zone,
+        )
+        assertEquals(3200.0, report.income, 0.01)
+        assertEquals(1200.0, report.spent, 0.01)
+        assertEquals(2000.0, report.remaining, 0.01)
+        assertEquals(10, report.daysElapsed)
+        assertEquals(120.0, report.dailyAverage, 0.01)
+        assertEquals(LocalDate.of(2026, 12, 3), report.peakDay)
+        assertEquals(650.0, report.peakDayAmount, 0.01)
+        assertEquals(1000.0, report.prevMonthSpent, 0.01)
+        assertEquals(20.0, report.changeVsPrevPct!!, 0.1)
+        assertEquals(1, report.overBudgetCategories.size)
+        assertEquals("Food", report.overBudgetCategories.first().category)
+        assertEquals("-$250", com.voicekanban.app.data.formatSignedMoney(-250.0, "$"))
+        assertEquals("$250", com.voicekanban.app.data.formatSignedMoney(250.0, "$"))
+
+        val trend = com.voicekanban.app.data.MoneyAnalytics.sixMonthTrend(txs, java.time.YearMonth.of(2026, 12), zone)
+        assertEquals(6, trend.size)
+        assertEquals(1000.0, trend[4].spent, 0.01)
+        assertEquals(1200.0, trend[5].spent, 0.01)
+
+        val share = com.voicekanban.app.data.MoneyAnalytics.formatReportShareText(report, "$")
+        assertTrue(share.contains("Total Spent"))
+        assertTrue(share.contains("Remaining Balance"))
+        assertTrue(share.contains("Food"))
+    }
+
+    @Test
+    fun aiExpenseAdviceParsesJsonAndFallsBackCleanly() {
+        val zone = ZoneId.of("UTC")
+        val at = LocalDate.of(2026, 11, 15).atTime(18, 0).atZone(zone).toInstant().toEpochMilli()
+        val txs = listOf(
+            com.voicekanban.app.data.Transaction("i1", 2500.0, com.voicekanban.app.data.TxType.INCOME, "Salary", "", at = at),
+            com.voicekanban.app.data.Transaction("e1", 900.0, com.voicekanban.app.data.TxType.EXPENSE, "Food", "Takeout", at = at),
+            com.voicekanban.app.data.Transaction("e2", 400.0, com.voicekanban.app.data.TxType.EXPENSE, "Shopping", "Clothes", at = at),
+        )
+        val report = com.voicekanban.app.data.MoneyAnalytics.buildMonthlyReport(
+            txs,
+            listOf(com.voicekanban.app.data.Budget("Food", 600.0)),
+            java.time.YearMonth.of(2026, 11),
+            LocalDate.of(2026, 12, 7),
+            zone,
+        )
+
+        val rawAi = """
+            <thought>Analyze nov spend</thought>
+            ```json
+            {
+              "headline": "Food pushed spending over budget in November",
+              "healthScore": 68,
+              "summary": "You saved 48% of income overall, but Food exceeded your limit by $300.",
+              "estimatedMonthlySavings": 240,
+              "topFindings": ["Food hit $900 vs $600 budget"],
+              "budgetRecommendations": [
+                {"category": "Food", "currentSpent": 900, "suggestedBudget": 700, "reason": "Gradual step down is easier to keep."}
+              ],
+              "savingTips": [
+                {"title": "Batch cook twice a week", "detail": "Replaces 4 takeout orders per month.", "potentialSaving": "Save ~$160/mo"}
+              ]
+            }
+            ```
+        """.trimIndent()
+
+        val parsed = com.voicekanban.app.data.MoneyAnalytics.parseAiAdvice(rawAi, report, "$", "Gemini")
+        assertFalse(parsed.isOfflineFallback)
+        assertEquals(68, parsed.healthScore)
+        assertEquals(240.0, parsed.estimatedMonthlySavings, 0.01)
+        assertEquals("Food", parsed.budgetRecommendations.first().category)
+        assertEquals(700.0, parsed.budgetRecommendations.first().suggestedBudget, 0.01)
+        assertEquals(1, parsed.savingTips.size)
+
+        val local = com.voicekanban.app.data.MoneyAnalytics.localSmartAdvice(report, "$", "Smart offline analysis")
+        assertTrue(local.isOfflineFallback)
+        assertTrue(local.topFindings.isNotEmpty())
+        assertTrue(local.budgetRecommendations.isNotEmpty())
+        assertTrue(local.savingTips.isNotEmpty())
+    }
+
+    @Test
+    fun workoutAnalyticsComputesFullHistoryDetails() {
+        val older = com.voicekanban.app.data.WorkoutSession(
+            id = "w1", typeId = "running", name = "Running", emoji = "🏃",
+            startedAt = 1_795_000_000_000L, durationSec = 1200L, distanceM = 3000.0, steps = 3200, calories = 220.0,
+        )
+        val latest = com.voicekanban.app.data.WorkoutSession(
+            id = "w2", typeId = "running", name = "Running", emoji = "🏃",
+            startedAt = 1_795_100_000_000L, durationSec = 1800L, distanceM = 5000.0, steps = 5000, calories = 360.0,
+        )
+        val details = com.voicekanban.app.data.WorkoutAnalytics.inspect(
+            session = latest,
+            allWorkouts = listOf(latest, older),
+            types = com.voicekanban.app.data.DEFAULT_WORKOUT_TYPES,
+        )
+        assertEquals(latest.startedAt + 1_800_000L, details.endedAt)
+        assertTrue(details.goalReached) // 30 min >= 25 min default running goal
+        assertEquals(5.0, details.distanceKm, 0.01)
+        assertEquals(10.0, details.avgSpeedKmh!!, 0.05) // 5 km in 0.5 h = 10 km/h
+        assertEquals("6:00 /km", details.formattedPace)
+        assertEquals(12.0, details.caloriesPerMin, 0.05)
+        assertEquals(1.0, details.avgStrideMeters!!, 0.01)
+        assertEquals("Hard", details.intensityLabel)
+        assertEquals(2, details.sameTypeOrdinal)
+        assertEquals(2, details.sameTypeCount)
+        assertTrue(details.isLongestForType)
+        assertTrue(details.isFarthestForType)
+        assertTrue(details.isHighestCaloriesForType)
+    }
+
+    @Test
+    fun existingV360UserDataLoadsWithoutDataLoss() {
+        val j = Json { ignoreUnknownKeys = true; encodeDefaults = true; isLenient = true; coerceInputValues = true }
+        val v360Json = """
+            {
+              "workspace": {
+                "boards": [{"id":"b1","title":"Personal","stages":[{"id":"todo","title":"To Do","color":4284704497,"cards":[{"id":"c1","text":"Existing task"}]}]}],
+                "activeBoardId": "b1"
+              },
+              "notes": [{"id":"n1","title":"My Note","body":"Keep me","color":4293590919}],
+              "transactions": [{"id":"t1","amount":125.5,"type":"EXPENSE","category":"Food","note":"Lunch","at":1795000000000}],
+              "budgets": [{"category":"Food","limit":600.0}],
+              "workouts": [{"id":"w1","typeId":"walking","name":"Walking","emoji":"🚶","startedAt":1795000000000,"durationSec":1800,"distanceM":2500.0,"steps":3100,"calories":140.0}]
+            }
+        """.trimIndent()
+        val state = j.decodeFromString(AppState.serializer(), v360Json)
+        assertEquals("Existing task", state.workspace.activeBoard.stages.first().cards.first().text)
+        assertEquals("My Note", state.notes.first().title)
+        assertEquals(125.5, state.transactions.first().amount, 0.001)
+        assertEquals(600.0, state.budgets.first().limit, 0.001)
+        assertEquals(1800L, state.workouts.first().durationSec)
+        assertEquals(3100, state.workouts.first().steps)
+    }
+
+    @Test
+    fun googlePasswordsCsvImportExportRoundTripAndZeroLossMerge() {
+        val sampleGoogleCsv = "\uFEFFname,url,username,password,note\r\n" +
+            "GitHub,https://github.com/login,dev@example.com,\"p@ss,with\"\"quotes\",2FA recovery\r\n" +
+            ",https://www.netflix.com/login,viewer@example.com,Stream123!,\"Line 1\nLine 2\"\r\n" +
+            ",android://abc123@com.spotify.music/,musicfan,BeatDrop99,\r\n" +
+            "EmptyPass,https://ignored.example.com,nobody,,should skip\r\n"
+
+        val parsed = com.voicekanban.app.security.GooglePasswordCsv.parse(sampleGoogleCsv)
+        assertEquals(3, parsed.entries.size)
+        assertEquals(1, parsed.skippedEmpty)
+
+        val gh = parsed.entries[0]
+        assertEquals("GitHub", gh.title)
+        assertEquals("https://github.com/login", gh.url)
+        assertEquals("dev@example.com", gh.username)
+        assertEquals("p@ss,with\"quotes", gh.password)
+        assertEquals("2FA recovery", gh.notes)
+
+        val nf = parsed.entries[1]
+        assertEquals("netflix.com", nf.title)
+        assertEquals("Line 1\nLine 2", nf.notes)
+
+        val sp = parsed.entries[2]
+        assertEquals("com.spotify.music", sp.title)
+
+        // Legacy 4-column Chrome export without note column
+        val legacy4Col = "name,url,username,password\nExample,https://example.com,user,Secret#1\n"
+        val legacyParsed = com.voicekanban.app.security.GooglePasswordCsv.parse(legacy4Col)
+        assertEquals(1, legacyParsed.entries.size)
+        assertEquals("Secret#1", legacyParsed.entries.first().password)
+
+        // Zero-loss merge: skips exact duplicate, keeps new entries and changed-password entries without overwriting existing
+        val existing = listOf(
+            com.voicekanban.app.data.PasswordEntry("p-keep", "GitHub", "dev@example.com", "p@ss,with\"quotes", "https://github.com"),
+            com.voicekanban.app.data.PasswordEntry("p-mine", "My Bank", "me@bank.com", "OldBankPass", "bank.example.com"),
+        )
+        val plan = com.voicekanban.app.security.GooglePasswordCsv.planMerge(existing, parsed.entries)
+        assertEquals(1, plan.duplicateCount) // GitHub exact duplicate skipped
+        assertEquals(2, plan.toAdd.size) // Netflix + Spotify added
+
+        // Export -> Google Password Manager CSV format + round-trip verification
+        val exported = com.voicekanban.app.security.GooglePasswordCsv.export(existing + plan.toAdd)
+        assertTrue(exported.startsWith("name,url,username,password,note\r\n"))
+        assertTrue(exported.contains("https://bank.example.com")) // Bare domain normalized with https://
+        val reimported = com.voicekanban.app.security.GooglePasswordCsv.parse(exported)
+        assertEquals(4, reimported.entries.size)
+        assertEquals("p@ss,with\"quotes", reimported.entries[0].password)
+        assertEquals("Line 1\nLine 2", reimported.entries[2].notes)
+    }
+
     @Test
     fun liveMusicSearchAndStreamExtractionWhenEnabled() {
         if (System.getenv("VOXBAN_LIVE_NET_TEST") != "true") return

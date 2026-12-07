@@ -203,16 +203,25 @@ object Assistant {
     private fun moneyContext(w: World): String {
         val zone = ZoneId.systemDefault()
         val month = java.time.YearMonth.now()
+        val lastMonth = month.minusMonths(1)
         val inMonth = w.transactions.filter { java.time.YearMonth.from(Instant.ofEpochMilli(it.at).atZone(zone)) == month }
+        val inLastMonth = w.transactions.filter { java.time.YearMonth.from(Instant.ofEpochMilli(it.at).atZone(zone)) == lastMonth }
         val income = inMonth.filter { it.type == com.voicekanban.app.data.TxType.INCOME }.sumOf { it.amount }
         val spent = inMonth.filter { it.type == com.voicekanban.app.data.TxType.EXPENSE }.sumOf { it.amount }
+        val lastIncome = inLastMonth.filter { it.type == com.voicekanban.app.data.TxType.INCOME }.sumOf { it.amount }
+        val lastSpent = inLastMonth.filter { it.type == com.voicekanban.app.data.TxType.EXPENSE }.sumOf { it.amount }
         fun m(a: Double) = com.voicekanban.app.data.formatMoney(a, w.currency)
+        fun sm(a: Double) = com.voicekanban.app.data.formatSignedMoney(a, w.currency)
         val byCat = inMonth.filter { it.type == com.voicekanban.app.data.TxType.EXPENSE }.groupBy { it.category }.mapValues { e -> e.value.sumOf { it.amount } }
+        val lastByCat = inLastMonth.filter { it.type == com.voicekanban.app.data.TxType.EXPENSE }.groupBy { it.category }.mapValues { e -> e.value.sumOf { it.amount } }
         val budgets = if (w.budgets.isEmpty()) "none" else w.budgets.joinToString("; ") { b -> "${b.category} ${m(byCat[b.category] ?: 0.0)} of ${m(b.limit)}" }
         val recent = w.transactions.sortedByDescending { it.at }.take(25).joinToString("\n") { t ->
             "  - [${t.id}] ${DateParser.iso(t.at).take(10)} ${t.type.name.lowercase()} ${m(t.amount)} ${t.category}${if (t.note.isNotBlank()) " \"${t.note}\"" else ""}"
         }.ifBlank { "  (no transactions yet)" }
-        return "Currency ${w.currency}. This month ($month): income ${m(income)}, spent ${m(spent)}, balance ${m(income - spent)}.\n" +
+        val lastSummary = if (inLastMonth.isEmpty()) "Last month ($lastMonth): no transactions."
+        else "Last month ($lastMonth): income ${m(lastIncome)}, spent ${m(lastSpent)}, remaining ${sm(lastIncome - lastSpent)} (top: ${lastByCat.entries.sortedByDescending { it.value }.take(4).joinToString(", ") { "${it.key} ${m(it.value)}" }.ifBlank { "none" }})."
+        return "Currency ${w.currency}. This month ($month): income ${m(income)}, spent ${m(spent)}, remaining balance ${sm(income - spent)}.\n" +
+            "$lastSummary\n" +
             "Spent by category: ${byCat.entries.sortedByDescending { it.value }.joinToString(", ") { "${it.key} ${m(it.value)}" }.ifBlank { "nothing yet" }}\n" +
             "Budgets: $budgets\nRecent transactions:\n$recent"
     }
@@ -662,6 +671,74 @@ ${moneyContext(world)}
         // Rules handle clear commands instantly; use AI for anything they can't parse.
         if (rulesOutcome.mutated) return AssistantResult(rulesOutcome.changes.joinToString("\n"), rulesOutcome, "Quick command")
         return run(context, input, emptyList(), world, settings, apiKey)
+    }
+
+    // ------------------------------------------------------------ money advisor
+
+    /** Reads [targetMonth] expenses (defaults to last month) and asks the chosen AI for budget & money-saving suggestions. */
+    suspend fun analyzeExpenses(
+        context: Context,
+        transactions: List<com.voicekanban.app.data.Transaction>,
+        budgets: List<com.voicekanban.app.data.Budget>,
+        currency: String,
+        settings: Settings,
+        apiKey: String,
+        targetMonth: java.time.YearMonth = java.time.YearMonth.now().minusMonths(1),
+    ): com.voicekanban.app.data.AiExpenseAdvice {
+        val report = com.voicekanban.app.data.MoneyAnalytics.buildMonthlyReport(transactions, budgets, targetMonth)
+        val currentMonth = java.time.YearMonth.now()
+        val currentReport = if (targetMonth != currentMonth) {
+            com.voicekanban.app.data.MoneyAnalytics.buildMonthlyReport(transactions, budgets, currentMonth)
+        } else null
+
+        if (report.spent <= 0.0) {
+            return com.voicekanban.app.data.MoneyAnalytics.localSmartAdvice(report, currency, "No expenses logged")
+        }
+
+        val (system, prompt) = com.voicekanban.app.data.MoneyAnalytics.buildAiPromptForMonth(
+            report = report,
+            budgets = budgets,
+            currency = currency,
+            language = settings.appLanguage,
+            userName = settings.userName,
+            currentMonthReport = currentReport,
+        )
+
+        return when (settings.engine) {
+            Engine.ON_DEVICE -> {
+                val spec = Gemma4Catalog.byId(settings.gemmaModelId)
+                val raw = LocalGemmaEngine.generateStructuredText(context, spec.id, system, prompt)
+                if (!raw.isNullOrBlank()) {
+                    com.voicekanban.app.data.MoneyAnalytics.parseAiAdvice(raw, report, currency, "${spec.name} · On-device")
+                } else {
+                    com.voicekanban.app.data.MoneyAnalytics.localSmartAdvice(
+                        report,
+                        currency,
+                        "Smart offline analysis (${spec.name} not downloaded yet)",
+                    )
+                }
+            }
+            Engine.OPENAI, Engine.GEMINI, Engine.CLAUDE, Engine.OPENROUTER -> {
+                if (apiKey.isNotBlank()) {
+                    val raw = CloudProviders.complete(
+                        engine = settings.engine,
+                        apiKey = apiKey,
+                        model = settings.cloudModels[settings.engine.name],
+                        system = system,
+                        history = listOf(Turn(true, prompt)),
+                        maxTokens = 1600,
+                    )
+                    com.voicekanban.app.data.MoneyAnalytics.parseAiAdvice(raw, report, currency, settings.engine.label)
+                } else {
+                    com.voicekanban.app.data.MoneyAnalytics.localSmartAdvice(
+                        report,
+                        currency,
+                        "Smart offline analysis (add a ${settings.engine.label} key in Settings for cloud AI)",
+                    )
+                }
+            }
+            else -> com.voicekanban.app.data.MoneyAnalytics.localSmartAdvice(report, currency, "Smart offline analysis")
+        }
     }
 
     // ------------------------------------------------------------ note writer

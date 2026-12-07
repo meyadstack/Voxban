@@ -477,6 +477,30 @@ Use "# " headings, "- " bullets, "- [ ] " to-dos, and **bold**. Keep facts exact
         }
     }
 
+    suspend fun generateStructuredText(
+        context: Context,
+        modelId: String,
+        systemInstruction: String,
+        prompt: String,
+    ): String? = withContext(Dispatchers.IO) {
+        val path = Gemma4DownloadManager.readyModelPath(context, modelId) ?: return@withContext null
+        mutex.withLock {
+            runCatching {
+                val eng = ensureEngine(context, modelId, path)
+                eng.createConversation(
+                    ConversationConfig(
+                        systemInstruction = Contents.of(systemInstruction),
+                        samplerConfig = SamplerConfig(topK = 40, topP = 0.9, temperature = 0.25),
+                        thinkingConfig = ThinkingConfig(enableThinking = false),
+                    ),
+                ).use { conv ->
+                    val msg = conv.sendMessage(prompt)
+                    msg.contents.contents.filterIsInstance<Content.Text>().joinToString("") { it.text }.trim()
+                }
+            }.getOrNull()
+        }
+    }
+
     private fun buildOnDevicePrompt(world: World, settings: Settings): String {
         val who = settings.userName.trim().let { if (it.isNotEmpty()) " The user's name is \"$it\"." else "" }
         val lang = settings.appLanguage

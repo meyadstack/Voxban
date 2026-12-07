@@ -120,6 +120,7 @@ pub fn build_router(ctx: Arc<AppContext>) -> Router {
         .route("/api/pair/unlink", post(pair_unlink))
         .route("/api/sync", post(sync_from_phone))
         .route("/api/ai/chat", post(ai_chat))
+        .route("/api/ai/money-advice", post(ai_money_advice))
         .route("/api/ai/gemma/status", get(ai_gemma_status))
         .route("/api/ai/gemma/download", post(ai_gemma_download))
         .route("/api/music/search", get(music_search))
@@ -402,6 +403,25 @@ async fn ai_chat(
         "engine": reply.engine,
         "state": state_clone,
     }))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct MoneyAdviceReq {
+    #[serde(default)]
+    year: Option<i32>,
+    #[serde(default)]
+    month: Option<u32>,
+}
+
+async fn ai_money_advice(
+    State(ctx): State<Arc<AppContext>>,
+    Json(req): Json<MoneyAdviceReq>,
+) -> impl IntoResponse {
+    let keys = ctx.keys.read().await.clone();
+    let state_clone = ctx.state.read().await.clone();
+    let advice = ai::analyze_money_expenses(&state_clone, &keys, req.year, req.month).await;
+    Json(advice)
 }
 
 async fn ai_gemma_status(State(ctx): State<Arc<AppContext>>) -> impl IntoResponse {
