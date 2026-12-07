@@ -23,8 +23,8 @@ android {
         applicationId = "com.voicekanban.app.native"
         minSdk = 28
         targetSdk = 36
-        versionCode = 15
-        versionName = "3.6.0"
+        versionCode = 16
+        versionName = "3.7.0"
     }
 
     signingConfigs {
