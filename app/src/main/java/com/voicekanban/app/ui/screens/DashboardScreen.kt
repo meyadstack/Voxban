@@ -70,6 +70,8 @@ fun DashboardScreen(vm: MainViewModel, onSettings: () -> Unit) {
     val app by vm.state.collectAsState()
     val vault by vm.vault.collectAsState()
     val live by WorkoutTracker.live.collectAsState()
+    val health by com.voicekanban.app.fitness.GoogleHealthManager.snapshot.collectAsState()
+    LaunchedEffect(Unit) { vm.refreshGoogleHealth() }
     val cur = vm.currency
     val now = System.currentTimeMillis()
     val today = LocalDate.now()
@@ -309,6 +311,26 @@ fun DashboardScreen(vm: MainViewModel, onSettings: () -> Unit) {
                                     interactive = false,
                                     compact = true,
                                 )
+                            }
+                        }
+                        if (health.connected && (health.todaySteps > 0L || health.todayCalories > 0.0)) {
+                            Row(
+                                Modifier.padding(top = 10.dp).fillMaxWidth().clip(RoundedCornerShape(14.dp))
+                                    .background(c.surface).border(1.dp, c.border, RoundedCornerShape(14.dp))
+                                    .padding(horizontal = 12.dp, vertical = 7.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                            ) {
+                                Text(
+                                    "❤️ %,d steps · %.0f kcal today".format(health.todaySteps, health.todayCalories),
+                                    fontSize = 11.sp,
+                                    fontWeight = FontWeight.Medium,
+                                    color = c.ink,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f),
+                                )
+                                Text("Google Health", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = c.low)
                             }
                         }
                     }

@@ -155,6 +155,8 @@ fun SettingsSheet(
             Text("Body weight (for calories): ${s.weightKg.toInt()} kg", style = MaterialTheme.typography.labelLarge, color = c.ink)
             androidx.compose.material3.Slider(s.weightKg.toFloat(), { v -> vm.updateSettings { it.copy(weightKg = v.toInt().toDouble()) } }, valueRange = 30f..160f)
         }
+        Spacer(Modifier.height(10.dp))
+        GoogleHealthCard(vm = vm, compact = true)
 
         SectionLabel("Backup & restore")
         BackupPanel(vm)

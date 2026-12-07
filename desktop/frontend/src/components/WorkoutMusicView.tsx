@@ -705,7 +705,17 @@ export function WorkoutMusicView({ state, onSaveState, music, onReloadState }: P
                   {s.emoji}
                 </div>
                 <div className="flex-1 min-w-0">
-                  <div className="text-sm font-semibold truncate">{s.name}</div>
+                  <div className="flex items-center gap-2">
+                    <span className="text-sm font-semibold truncate">{s.name}</span>
+                    {s.id.startsWith("hc-") && (
+                      <span
+                        className="px-2 py-0.5 rounded-full text-[10px] font-semibold shrink-0"
+                        style={{ background: "var(--vk-low-soft)", color: "var(--vk-low)" }}
+                      >
+                        Google Health
+                      </span>
+                    )}
+                  </div>
                   <div className="text-xs truncate" style={{ color: "var(--vk-ink-2)" }}>
                     {[
                       new Date(s.startedAt).toLocaleDateString(undefined, { month: "short", day: "numeric" }),
@@ -747,8 +757,16 @@ export function WorkoutMusicView({ state, onSaveState, music, onReloadState }: P
           >
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h3 className="text-lg font-bold">
-                  {selectedSession.emoji} {selectedSession.name}
+                <h3 className="text-lg font-bold flex items-center gap-2">
+                  <span>{selectedSession.emoji} {selectedSession.name}</span>
+                  {selectedSession.id.startsWith("hc-") && (
+                    <span
+                      className="px-2 py-0.5 rounded-full text-[10px] font-semibold"
+                      style={{ background: "var(--vk-low-soft)", color: "var(--vk-low)" }}
+                    >
+                      Google Health
+                    </span>
+                  )}
                 </h3>
                 <p className="text-xs mt-0.5" style={{ color: "var(--vk-ink-2)" }}>
                   {new Date(selectedSession.startedAt).toLocaleDateString(undefined, {

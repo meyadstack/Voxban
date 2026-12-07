@@ -595,6 +595,58 @@ class MainViewModel(app: Application) : AndroidViewModel(app) {
             if (s.steps > 0) "${s.steps} steps" else null,
             "%.0f kcal".format(s.calories),
         ).joinToString(" · "))
+        if (state.value.settings.healthConnectAutoSync) {
+            viewModelScope.launch {
+                val pushed = com.voicekanban.app.fitness.GoogleHealthManager.pushWorkout(getApplication(), s)
+                if (pushed) {
+                    val now = System.currentTimeMillis()
+                    repo.updateSettings { it.copy(lastHealthSyncAt = now) }
+                    com.voicekanban.app.fitness.GoogleHealthManager.refreshStatus(getApplication(), now)
+                }
+            }
+        }
+    }
+
+    /** Refreshes Google Health Connect status & today's metrics. */
+    fun refreshGoogleHealth() {
+        viewModelScope.launch {
+            com.voicekanban.app.fitness.GoogleHealthManager.refreshStatus(
+                getApplication(),
+                state.value.settings.lastHealthSyncAt,
+            )
+        }
+    }
+
+    /** Two-way sync with Google Health Connect: imports external workouts (zero data loss) & uploads Voxban workouts. */
+    fun syncGoogleHealth(showToastOnDone: Boolean = true) {
+        viewModelScope.launch {
+            runCatching {
+                com.voicekanban.app.fitness.GoogleHealthManager.syncTwoWay(
+                    getApplication(),
+                    state.value.workouts,
+                )
+            }.onSuccess { (summary, mergedWorkouts) ->
+                val now = System.currentTimeMillis()
+                repo.update { st ->
+                    st.copy(
+                        workouts = mergedWorkouts,
+                        settings = st.settings.copy(lastHealthSyncAt = now),
+                    )
+                }
+                if (showToastOnDone) {
+                    val details = buildList {
+                        if (summary.importedWorkouts > 0) add("imported ${summary.importedWorkouts} workout${if (summary.importedWorkouts == 1) "" else "s"}")
+                        if (summary.uploadedWorkouts > 0) add("synced ${summary.uploadedWorkouts} to Google Health")
+                        if (summary.todaySteps > 0) add("${"%,d".format(summary.todaySteps)} steps today")
+                    }.ifEmpty { listOf("Everything is up to date") }.joinToString(" · ")
+                    showToast(ToastKind.SUCCESS, "Google Health synced", details)
+                }
+            }.onFailure { err ->
+                if (showToastOnDone) {
+                    showToast(ToastKind.ERROR, "Google Health sync failed", err.message)
+                }
+            }
+        }
     }
 
     fun saveWorkoutType(t: com.voicekanban.app.data.WorkoutType) = repo.update { st ->

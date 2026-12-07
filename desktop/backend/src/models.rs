@@ -3,7 +3,7 @@ use rand::Rng;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
 
-pub const APP_VERSION: &str = "3.7.0";
+pub const APP_VERSION: &str = "3.8.0";
 pub const SUPPORT_EMAIL: &str = "abdullahmeyad7@gmail.com";
 pub const GITHUB_RELEASES_URL: &str = "https://github.com/meyadstack/Voxban/releases/latest";
 pub const GITHUB_API_LATEST_URL: &str =
@@ -559,6 +559,10 @@ pub struct Settings {
     #[serde(default = "default_weight")]
     pub weight_kg: f64,
     #[serde(default = "default_true")]
+    pub health_connect_auto_sync: bool,
+    #[serde(default)]
+    pub last_health_sync_at: i64,
+    #[serde(default = "default_true")]
     pub auto_check_updates: bool,
     #[serde(default, deserialize_with = "deserialize_null_default")]
     pub dismissed_update_tag: String,
@@ -594,6 +598,8 @@ impl Default for Settings {
             gemma_model_id: default_gemma_model(),
             currency: "$".into(),
             weight_kg: 70.0,
+            health_connect_auto_sync: true,
+            last_health_sync_at: 0,
             auto_check_updates: true,
             dismissed_update_tag: String::new(),
             speak_replies: false,

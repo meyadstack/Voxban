@@ -54,6 +54,8 @@
 -keep class com.voicekanban.app.music.** { *; }
 -keep class com.voicekanban.app.support.** { *; }
 -keep class com.voicekanban.app.sync.** { *; }
+-keep class androidx.health.connect.** { *; }
+-dontwarn androidx.health.connect.**
 -dontwarn com.google.auto.value.AutoValue
 -dontwarn java.lang.reflect.AnnotatedParameterizedType
 -dontwarn java.lang.reflect.AnnotatedType

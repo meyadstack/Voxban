@@ -6,6 +6,7 @@ import android.os.Build
 import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -21,17 +22,22 @@ import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.GpsFixed
 import androidx.compose.material.icons.rounded.GpsNotFixed
 import androidx.compose.material.icons.rounded.NotificationsActive
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -51,8 +57,11 @@ import com.voicekanban.app.data.WorkoutReminder
 import com.voicekanban.app.data.WorkoutSession
 import com.voicekanban.app.data.WorkoutType
 import com.voicekanban.app.data.newId
+import com.voicekanban.app.fitness.GoogleHealthManager
+import com.voicekanban.app.fitness.HealthConnectAvailability
 import com.voicekanban.app.fitness.LiveWorkout
 import com.voicekanban.app.fitness.WorkoutTracker
+import androidx.health.connect.client.PermissionController
 import com.voicekanban.app.ui.MainViewModel
 import com.voicekanban.app.ui.components.Chip
 import com.voicekanban.app.ui.components.LineAreaChart
@@ -187,6 +196,9 @@ fun WorkoutScreen(vm: MainViewModel) {
                         )
                     }
 
+                    // Google Health Connect two-way sync card
+                    GoogleHealthCard(vm = vm)
+
                     ReminderCard(app.workoutReminder, app.types, onChange = { vm.setWorkoutReminder(it) }, open = reminderOpen)
 
                     // History (clickable rows open full workout details sheet)
@@ -207,7 +219,14 @@ fun WorkoutScreen(vm: MainViewModel) {
                             Box(Modifier.size(42.dp).clip(RoundedCornerShape(14.dp)).background(c.surfaceWell), contentAlignment = Alignment.Center) { Text(s.emoji, fontSize = 20.sp) }
                             Spacer(Modifier.width(12.dp))
                             Column(Modifier.weight(1f)) {
-                                Text(s.name, style = MaterialTheme.typography.titleSmall, color = c.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                    Text(s.name, style = MaterialTheme.typography.titleSmall, color = c.ink, maxLines = 1, overflow = TextOverflow.Ellipsis, modifier = Modifier.weight(1f, fill = false))
+                                    if (s.id.startsWith("hc-")) {
+                                        Box(Modifier.clip(CircleShape).background(c.lowSoft).padding(horizontal = 6.dp, vertical = 2.dp)) {
+                                            Text("Google Health", fontSize = 9.sp, fontWeight = FontWeight.SemiBold, color = c.low)
+                                        }
+                                    }
+                                }
                                 Text(
                                     listOfNotNull(
                                         relativeTime(s.startedAt), WorkoutTracker.formatDuration(s.durationSec * 1000),
@@ -261,6 +280,223 @@ fun WorkoutScreen(vm: MainViewModel) {
 }
 
 private val reminderOpen = mutableStateOf(false)
+
+/** Connects to Google Health Connect, displays today's health stats, and runs two-way workout sync. */
+@Composable
+fun GoogleHealthCard(vm: MainViewModel, compact: Boolean = false) {
+    val c = VK.colors
+    val ctx = LocalContext.current
+    val app by vm.state.collectAsState()
+    val health by GoogleHealthManager.snapshot.collectAsState()
+    val lifecycle = androidx.lifecycle.compose.LocalLifecycleOwner.current
+
+    val permLauncher = rememberLauncherForActivityResult(
+        PermissionController.createRequestPermissionResultContract(),
+    ) { granted ->
+        if (granted.any { it in GoogleHealthManager.CORE_PERMISSIONS }) {
+            vm.syncGoogleHealth(showToastOnDone = true)
+        } else {
+            vm.refreshGoogleHealth()
+        }
+    }
+
+    LaunchedEffect(Unit) { vm.refreshGoogleHealth() }
+    DisposableEffect(lifecycle) {
+        val obs = androidx.lifecycle.LifecycleEventObserver { _, ev ->
+            if (ev == androidx.lifecycle.Lifecycle.Event.ON_RESUME) vm.refreshGoogleHealth()
+        }
+        lifecycle.lifecycle.addObserver(obs)
+        onDispose { lifecycle.lifecycle.removeObserver(obs) }
+    }
+
+    val shape = RoundedCornerShape(if (compact) 20.dp else 24.dp)
+    val bg = if (compact) c.surface else c.raised
+
+    Column(
+        Modifier.fillMaxWidth().clip(shape).background(bg).border(1.dp, c.border, shape)
+            .padding(if (compact) 14.dp else VK.responsive.cardPadding),
+        verticalArrangement = Arrangement.spacedBy(10.dp),
+    ) {
+        Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+            Box(
+                Modifier.size(38.dp).clip(CircleShape)
+                    .background(if (health.connected) c.lowSoft else c.limeTile),
+                contentAlignment = Alignment.Center,
+            ) {
+                Icon(
+                    Icons.Rounded.Favorite,
+                    null,
+                    tint = if (health.connected) c.low else c.onLime,
+                    modifier = Modifier.size(19.dp),
+                )
+            }
+            Spacer(Modifier.width(10.dp))
+            Column(Modifier.weight(1f)) {
+                Text("Google Health", style = MaterialTheme.typography.titleMedium, color = c.ink)
+                Text(
+                    when {
+                        health.availability == HealthConnectAvailability.INSTALL_OR_UPDATE_REQUIRED ->
+                            "Install Google Health Connect to sync workouts"
+                        health.availability == HealthConnectAvailability.UNAVAILABLE ->
+                            "Health Connect is unavailable on this device"
+                        health.connected && health.lastSyncedAt > 0L ->
+                            "Connected · synced ${relativeTime(health.lastSyncedAt)}"
+                        health.connected ->
+                            "Connected · tap Sync to import & upload workouts"
+                        else ->
+                            "Sync workouts, steps, distance & calories"
+                    },
+                    fontSize = 12.sp,
+                    color = c.inkSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
+            if (health.connected) {
+                Box(
+                    Modifier.clip(CircleShape).background(c.lowSoft)
+                        .padding(horizontal = 9.dp, vertical = 4.dp),
+                ) {
+                    Text("Connected", fontSize = 10.sp, fontWeight = FontWeight.SemiBold, color = c.low)
+                }
+            }
+        }
+
+        when {
+            health.availability == HealthConnectAvailability.INSTALL_OR_UPDATE_REQUIRED -> {
+                Button(
+                    onClick = { GoogleHealthManager.openInstallHealthConnect(ctx) },
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = c.limeTile, contentColor = c.onLime),
+                ) {
+                    Text("Install Google Health Connect", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                }
+            }
+
+            health.availability == HealthConnectAvailability.UNAVAILABLE -> {
+                Text(
+                    "Requires Android 9+ with Google Play services and Health Connect.",
+                    fontSize = 12.sp,
+                    color = c.inkTertiary,
+                )
+            }
+
+            !health.connected -> {
+                Text(
+                    "Works with Fitbit, Wear OS, Google Fit, Samsung Health, and any Health Connect app. Your data stays private on this phone.",
+                    fontSize = 12.sp,
+                    color = c.inkSecondary,
+                    lineHeight = 17.sp,
+                )
+                Button(
+                    onClick = {
+                        runCatching { permLauncher.launch(GoogleHealthManager.ALL_PERMISSIONS) }
+                            .onFailure { GoogleHealthManager.openHealthConnectSettings(ctx) }
+                    },
+                    modifier = Modifier.fillMaxWidth().height(46.dp),
+                    shape = CircleShape,
+                    colors = ButtonDefaults.buttonColors(containerColor = c.limeTile, contentColor = c.onLime),
+                ) {
+                    Icon(Icons.Rounded.Favorite, null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(7.dp))
+                    Text("Connect Google Health", fontWeight = FontWeight.SemiBold, fontSize = 13.sp)
+                }
+            }
+
+            else -> {
+                // Live today summary tiles from Google Health
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    HealthStatTile(Modifier.weight(1f), "%,d".format(health.todaySteps), "Steps today")
+                    HealthStatTile(Modifier.weight(1f), "%.0f".format(health.todayCalories), "kcal today")
+                    HealthStatTile(Modifier.weight(1f), "%.1f km".format(health.todayDistanceKm), "Distance")
+                }
+
+                if (health.latestHeartRateBpm != null || health.latestWeightKg != null) {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                        health.latestHeartRateBpm?.let { hr ->
+                            Box(
+                                Modifier.clip(CircleShape).background(c.surface).border(1.dp, c.border, CircleShape)
+                                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                            ) {
+                                Text("❤️ $hr bpm", fontSize = 11.sp, fontWeight = FontWeight.Medium, color = c.ink)
+                            }
+                        }
+                        health.latestWeightKg?.let { wKg ->
+                            val roundedKg = wKg.roundToInt().toDouble()
+                            val diff = kotlin.math.abs(app.settings.weightKg - roundedKg) >= 1.0
+                            Chip(
+                                text = if (diff) "Apply ${roundedKg.toInt()} kg weight" else "⚖️ ${roundedKg.toInt()} kg",
+                                selected = diff,
+                            ) {
+                                if (diff) {
+                                    vm.updateSettings { it.copy(weightKg = roundedKg.coerceIn(30.0, 160.0)) }
+                                    vm.showToast(com.voicekanban.app.ui.ToastKind.SUCCESS, "Updated body weight to ${roundedKg.toInt()} kg")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(
+                        onClick = { vm.syncGoogleHealth(showToastOnDone = true) },
+                        enabled = !health.syncing,
+                        modifier = Modifier.weight(1f).height(44.dp),
+                        shape = CircleShape,
+                        colors = ButtonDefaults.buttonColors(containerColor = c.ink, contentColor = c.raised),
+                    ) {
+                        if (health.syncing) {
+                            CircularProgressIndicator(Modifier.size(16.dp), strokeWidth = 2.dp, color = c.raised)
+                            Spacer(Modifier.width(7.dp))
+                            Text("Syncing...", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        } else {
+                            Icon(Icons.Rounded.Sync, null, modifier = Modifier.size(16.dp))
+                            Spacer(Modifier.width(6.dp))
+                            Text("Sync Now", fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+                        }
+                    }
+                    OutlinedButton(
+                        onClick = { GoogleHealthManager.openHealthConnectSettings(ctx) },
+                        modifier = Modifier.height(44.dp),
+                        shape = CircleShape,
+                        border = BorderStroke(1.dp, c.buttonBorder),
+                    ) {
+                        Icon(Icons.Rounded.Settings, "Health settings", tint = c.ink, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(5.dp))
+                        Text("Manage", color = c.ink, fontSize = 12.sp, fontWeight = FontWeight.Medium)
+                    }
+                }
+
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Auto-sync finished workouts", fontSize = 13.sp, color = c.ink, fontWeight = FontWeight.Medium)
+                        Text("Save Voxban sessions to Google Health automatically", fontSize = 11.sp, color = c.inkTertiary)
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    Switch(
+                        checked = app.settings.healthConnectAutoSync,
+                        onCheckedChange = { on -> vm.updateSettings { it.copy(healthConnectAutoSync = on) } },
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun HealthStatTile(modifier: Modifier, value: String, label: String) {
+    val c = VK.colors
+    Column(
+        modifier.clip(RoundedCornerShape(14.dp)).background(c.surface)
+            .border(1.dp, c.border, RoundedCornerShape(14.dp))
+            .padding(horizontal = 8.dp, vertical = 9.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
+    ) {
+        Text(value, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, color = c.ink, maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(label, fontSize = 10.sp, color = c.inkTertiary, maxLines = 1, overflow = TextOverflow.Ellipsis)
+    }
+}
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable

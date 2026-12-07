@@ -178,6 +178,8 @@ export interface Settings {
   gemmaModelId?: string;
   currency: string;
   weightKg: number;
+  healthConnectAutoSync?: boolean;
+  lastHealthSyncAt?: number;
   autoCheckUpdates: boolean;
   dismissedUpdateTag: string;
   speakReplies: boolean;

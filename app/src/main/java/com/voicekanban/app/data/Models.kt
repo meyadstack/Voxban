@@ -242,6 +242,10 @@ data class Settings(
     val currency: String = "",
     /** Body weight for calorie estimates. */
     val weightKg: Double = 70.0,
+    /** Automatically sync completed workouts to Google Health Connect when connected. */
+    val healthConnectAutoSync: Boolean = true,
+    /** Timestamp of last successful Google Health Connect sync (epoch millis). */
+    val lastHealthSyncAt: Long = 0L,
     /** Automatically check GitHub Releases for app updates on startup. */
     val autoCheckUpdates: Boolean = true,
     /** Release tag the user chose to skip ("Later"). */

@@ -23,8 +23,8 @@ android {
         applicationId = "com.voicekanban.app.native"
         minSdk = 28
         targetSdk = 36
-        versionCode = 16
-        versionName = "3.7.0"
+        versionCode = 17
+        versionName = "3.8.0"
     }
 
     signingConfigs {
@@ -98,6 +98,9 @@ dependencies {
 
     // Workout music player engine + Media3 playback & disk caching.
     implementation("com.github.MetrolistGroup.innertubex:innertubex:v0.13.1")
+
+    // Google Health Connect (sync workouts, steps, distance, calories, heart rate, and weight).
+    implementation("androidx.health.connect:connect-client:1.1.0")
     implementation("io.ktor:ktor-client-okhttp:3.6.1")
     implementation("io.ktor:ktor-client-content-negotiation:3.6.1")
     implementation("io.ktor:ktor-serialization-kotlinx-json:3.6.1")

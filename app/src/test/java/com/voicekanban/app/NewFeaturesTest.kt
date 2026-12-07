@@ -605,6 +605,42 @@ class NewFeaturesTest {
     }
 
     @Test
+    fun googleHealthMapsExerciseTypesAndMergesWithoutDataLoss() {
+        val runType = com.voicekanban.app.fitness.GoogleHealthManager.mapToHealthExerciseType("running", "Morning Run")
+        assertEquals(androidx.health.connect.client.records.ExerciseSessionRecord.EXERCISE_TYPE_RUNNING, runType)
+
+        val walkMapped = com.voicekanban.app.fitness.GoogleHealthManager.mapFromHealthExerciseType(
+            androidx.health.connect.client.records.ExerciseSessionRecord.EXERCISE_TYPE_WALKING,
+        )
+        assertEquals("walking", walkMapped.first)
+        assertEquals("Walking", walkMapped.second)
+
+        val hiitMapped = com.voicekanban.app.fitness.GoogleHealthManager.mapFromHealthExerciseType(
+            androidx.health.connect.client.records.ExerciseSessionRecord.EXERCISE_TYPE_HIGH_INTENSITY_INTERVAL_TRAINING,
+        )
+        assertEquals("hiit", hiitMapped.first)
+
+        // Zero-loss merge: keeps all existing sessions, skips exact ID & near-duplicate within 90s, adds new sessions
+        val existing = listOf(
+            com.voicekanban.app.data.WorkoutSession("w-local-1", "running", "Running", "🏃", 1_795_000_000_000L, 1800L, 5000.0, 4800, 340.0),
+            com.voicekanban.app.data.WorkoutSession("hc-already", "walking", "Walking", "🚶", 1_794_900_000_000L, 1200L, 1600.0, 2100, 95.0),
+        )
+        val imported = listOf(
+            // Exact ID duplicate -> skipped
+            com.voicekanban.app.data.WorkoutSession("hc-already", "walking", "Walking", "🚶", 1_794_900_000_000L, 1200L, 1600.0, 2100, 95.0),
+            // Near-duplicate within 30s of local Running session -> skipped
+            com.voicekanban.app.data.WorkoutSession("hc-dup-run", "running", "Running", "🏃", 1_795_000_030_000L, 1800L, 5000.0, 4800, 340.0),
+            // Brand new cycling session from smartwatch -> added
+            com.voicekanban.app.data.WorkoutSession("hc-new-cycle", "cycling", "Cycling", "🚴", 1_795_100_000_000L, 2400L, 12500.0, 0, 420.0),
+        )
+        val merged = com.voicekanban.app.fitness.GoogleHealthManager.mergeImportedWorkouts(existing, imported)
+        assertEquals(3, merged.size)
+        assertEquals("hc-new-cycle", merged[0].id) // newest first
+        assertTrue(merged.any { it.id == "w-local-1" })
+        assertTrue(merged.any { it.id == "hc-already" })
+    }
+
+    @Test
     fun liveMusicSearchAndStreamExtractionWhenEnabled() {
         if (System.getenv("VOXBAN_LIVE_NET_TEST") != "true") return
         kotlinx.coroutines.runBlocking {
